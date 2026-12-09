@@ -5,8 +5,10 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-testing/compare"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -301,6 +303,90 @@ resource "forgejo_team" "test" {
 				},
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"description", "can_create_org_repo", "includes_all_repositories"}, // These fields are computed/default
+			},
+		},
+	})
+}
+
+// TestAccTeamResource_parentRename verifies that the team follows its
+// organization through a rename, and is replaced only when it is pointed at a
+// different organization.
+func TestAccTeamResource_parentRename(t *testing.T) {
+	sameID := statecheck.CompareValue(compare.ValuesSame())
+	differentID := statecheck.CompareValue(compare.ValuesDiffer())
+	sameOrganizationID := statecheck.CompareValue(compare.ValuesSame())
+
+	config := func(orgName, childOrg string) string {
+		return providerConfig + fmt.Sprintf(`
+resource "forgejo_organization" "test" {
+	name = %q
+}
+resource "forgejo_organization" "other" {
+	name = "tftest-team-other"
+}
+resource "forgejo_team" "test" {
+	organization = forgejo_organization.%s.name
+	name         = "tftest"
+	is_admin     = true
+}`, orgName, childOrg)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			// Create and Read testing
+			{
+				Config: config("tftest-team-org", "test"),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_team.test", tfjsonpath.New("organization"), knownvalue.StringExact("tftest-team-org")),
+					statecheck.CompareValuePairs(
+						"forgejo_team.test", tfjsonpath.New("organization_id"),
+						"forgejo_organization.test", tfjsonpath.New("id"),
+						compare.ValuesSame(),
+					),
+					sameOrganizationID.AddStateValue("forgejo_team.test", tfjsonpath.New("organization_id")),
+					sameID.AddStateValue("forgejo_team.test", tfjsonpath.New("id")),
+					differentID.AddStateValue("forgejo_team.test", tfjsonpath.New("id")),
+				},
+			},
+			// Rename the organization
+			{
+				Config: config("tftest-team-renamed", "test"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_organization.test", plancheck.ResourceActionUpdate),
+						plancheck.ExpectResourceAction("forgejo_team.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_team.test", tfjsonpath.New("organization"), knownvalue.StringExact("tftest-team-renamed")),
+					statecheck.CompareValuePairs(
+						"forgejo_team.test", tfjsonpath.New("organization_id"),
+						"forgejo_organization.test", tfjsonpath.New("id"),
+						compare.ValuesSame(),
+					),
+					sameOrganizationID.AddStateValue("forgejo_team.test", tfjsonpath.New("organization_id")),
+					sameID.AddStateValue("forgejo_team.test", tfjsonpath.New("id")),
+				},
+			},
+			// Point the team at a different organization
+			{
+				Config: config("tftest-team-renamed", "other"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_team.test", plancheck.ResourceActionReplace),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_team.test", tfjsonpath.New("organization"), knownvalue.StringExact("tftest-team-other")),
+					statecheck.CompareValuePairs(
+						"forgejo_team.test", tfjsonpath.New("organization_id"),
+						"forgejo_organization.other", tfjsonpath.New("id"),
+						compare.ValuesSame(),
+					),
+					differentID.AddStateValue("forgejo_team.test", tfjsonpath.New("id")),
+				},
 			},
 		},
 	})

@@ -47,8 +47,9 @@ output "runner_token" {
 
 ### Required
 
-- `organization` (String) Name of the organization.
+- `organization` (String) Name of the organization the resource belongs to. Renaming the organization does not replace the resource; pointing it at a different organization does.
 
 ### Read-Only
 
+- `organization_id` (Number) Numeric identifier of the organization. Used to tell a renamed organization from a different one.
 - `token` (String, Sensitive) Runner registration token. Hand to a runner daemon (e.g. via Kubernetes secret or systemd EnvironmentFile).

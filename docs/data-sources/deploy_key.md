@@ -35,8 +35,8 @@ data "forgejo_repository" "user" {
 
 # Existing deploy key
 data "forgejo_deploy_key" "this" {
-  repository_id = data.forgejo_repository.user.id
-  title         = "test_key"
+  repository = data.forgejo_repository.user.full_name
+  title      = "test_key"
 }
 ```
 
@@ -45,7 +45,7 @@ data "forgejo_deploy_key" "this" {
 
 ### Required
 
-- `repository_id` (Number) Numeric identifier of the repository.
+- `repository` (String) Repository the deploy key belongs to, in the format `owner/repo`.
 - `title` (String) Title of the deploy key.
 
 ### Read-Only

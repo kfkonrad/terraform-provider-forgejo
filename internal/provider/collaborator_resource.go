@@ -20,9 +20,11 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource                = &collaboratorResource{}
-	_ resource.ResourceWithConfigure   = &collaboratorResource{}
-	_ resource.ResourceWithImportState = &collaboratorResource{}
+	_ resource.Resource                 = &collaboratorResource{}
+	_ resource.ResourceWithConfigure    = &collaboratorResource{}
+	_ resource.ResourceWithImportState  = &collaboratorResource{}
+	_ resource.ResourceWithModifyPlan   = &collaboratorResource{}
+	_ resource.ResourceWithUpgradeState = &collaboratorResource{}
 )
 
 // collaboratorResource is the resource implementation.
@@ -32,6 +34,7 @@ type collaboratorResource struct {
 
 // collaboratorResourceModel maps the resource schema data.
 type collaboratorResourceModel struct {
+	Repository   types.String `tfsdk:"repository"`
 	RepositoryID types.Int64  `tfsdk:"repository_id"`
 	User         types.String `tfsdk:"user"`
 	Permission   types.String `tfsdk:"permission"`
@@ -46,13 +49,18 @@ func (r *collaboratorResource) Metadata(_ context.Context, req resource.Metadata
 func (r *collaboratorResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo collaborator resource.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
-			"repository_id": schema.Int64Attribute{
-				Description: "Numeric identifier of the repository.",
+			"repository": schema.StringAttribute{
+				Description: repositoryRefDescription,
 				Required:    true,
+			},
+			"repository_id": schema.Int64Attribute{
+				Description: repositoryIDDescription,
+				Computed:    true,
 				PlanModifiers: []planmodifier.Int64{
-					int64planmodifier.RequiresReplace(),
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"user": schema.StringAttribute{
@@ -128,26 +136,9 @@ func (r *collaboratorResource) ImportState(ctx context.Context, req resource.Imp
 	})
 
 	// Get repository information to obtain the numeric ID
-	repo, res, err := r.client.GetRepo(owner, repoName)
-	if err != nil {
-		if res != nil {
-			tflog.Error(ctx, "Error fetching repository", map[string]any{
-				"status": res.Status,
-			})
-		}
-
-		var msg string
-		if res != nil {
-			switch res.StatusCode {
-			case 404:
-				msg = fmt.Sprintf("Repository %s/%s not found", owner, repoName)
-			default:
-				msg = fmt.Sprintf("Error fetching repository: %s", err)
-			}
-		} else {
-			msg = fmt.Sprintf("Error fetching repository: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to import collaborator", msg)
+	repo, diags := plannedRepository(ctx, r.client, types.StringValue(fmt.Sprintf("%s/%s", owner, repoName)), types.Int64Null())
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -179,74 +170,63 @@ func (r *collaboratorResource) ImportState(ctx context.Context, req resource.Imp
 
 	// Initialize state model with fetched data
 	data := collaboratorResourceModel{
+		Repository:   types.StringValue(repo.FullName),
 		RepositoryID: types.Int64Value(repo.ID),
 		User:         types.StringValue(username),
 		Permission:   types.StringValue(string(perms.Permission)),
 	}
 
 	// Save the imported state
-	diags := resp.State.Set(ctx, &data)
+	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	tflog.Info(ctx, "Collaborator imported successfully", map[string]any{
+		"repository":    repo.FullName,
 		"repository_id": repo.ID,
 		"user":          username,
 		"permission":    perms.Permission,
 	})
 }
 
+// ModifyPlan tells a renamed repository (update in place) from a different
+// repository (replace) when `repository` changes.
+func (r *collaboratorResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanRepositoryRef(ctx, r.client, req, resp)
+}
+
+// UpgradeState adds `repository` to state written before schema version 1.
+func (r *collaboratorResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillRepositoryName(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *collaboratorResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create collaborator resource"))
 
-	var (
-		repo repositoryResourceModel
-		data collaboratorResourceModel
-	)
+	var data collaboratorResourceModel
 
 	// Read Terraform plan data into model
-	diags := req.Plan.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
-				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
-
+	// Resolve the repository named by the plan
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Create collaborator", map[string]any{
-		"owner":        repo.Owner.ValueString(),
-		"repo":         repo.Name.ValueString(),
+		"owner":        owner,
+		"repo":         repo,
 		"collaborator": data.User.ValueString(),
 		"permission":   data.Permission.ValueString(),
 	})
@@ -256,7 +236,7 @@ func (r *collaboratorResource) Create(ctx context.Context, req resource.CreateRe
 	opts := forgejo.AddCollaboratorOption{Permission: &am}
 
 	// Validate API request body
-	err = opts.Validate()
+	err := opts.Validate()
 	if err != nil {
 		resp.Diagnostics.AddError("Input validation error", err.Error())
 
@@ -265,9 +245,9 @@ func (r *collaboratorResource) Create(ctx context.Context, req resource.CreateRe
 
 	// Use Forgejo client to add new collaborator
 	accessMu.Lock()
-	res, err = r.client.AddCollaborator(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+	res, err := r.client.AddCollaborator(
+		owner,
+		repo,
 		data.User.ValueString(),
 		opts,
 	)
@@ -285,16 +265,16 @@ func (r *collaboratorResource) Create(ctx context.Context, req resource.CreateRe
 			case 403:
 				msg = fmt.Sprintf(
 					"Collaborator with user %s repo %s and name %s forbidden: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					data.User.String(),
 					err,
 				)
 			case 404:
 				msg = fmt.Sprintf(
 					"Collaborator with user %s repo %s and name %s not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					data.User.String(),
 					err,
 				)
@@ -309,6 +289,9 @@ func (r *collaboratorResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -318,58 +301,43 @@ func (r *collaboratorResource) Create(ctx context.Context, req resource.CreateRe
 func (r *collaboratorResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	defer un(trace(ctx, "Read collaborator resource"))
 
-	var (
-		repo repositoryResourceModel
-		data collaboratorResourceModel
-	)
+	var data collaboratorResourceModel
 
 	// Read Terraform prior state data into the model
-	diags := req.State.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
+	// Resolve the repository the resource belongs to
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !found {
+		resp.Diagnostics.AddError(
+			"Unable to get repository by id",
+			fmt.Sprintf(
+				"Repository with id %d not found.",
 				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
+			),
+		)
 
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Read collaborator", map[string]any{
-		"owner":        repo.Owner.ValueString(),
-		"repo":         repo.Name.ValueString(),
+		"owner":        owner,
+		"repo":         repo,
 		"collaborator": data.User.ValueString(),
 	})
 
 	// Use Forgejo client to get collaborator permission
 	perms, res, err := r.client.CollaboratorPermission(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+		owner,
+		repo,
 		data.User.ValueString(),
 	)
 	if err != nil {
@@ -385,16 +353,16 @@ func (r *collaboratorResource) Read(ctx context.Context, req resource.ReadReques
 			case 403:
 				msg = fmt.Sprintf(
 					"Collaborator with user %s repo %s and name %s forbidden: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					data.User.String(),
 					err,
 				)
 			case 404:
 				msg = fmt.Sprintf(
 					"Collaborator with user %s repo %s and name %s not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					data.User.String(),
 					err,
 				)
@@ -410,6 +378,9 @@ func (r *collaboratorResource) Read(ctx context.Context, req resource.ReadReques
 	// Map response body to model
 	data.Permission = types.StringValue(string(perms.Permission))
 
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -419,51 +390,25 @@ func (r *collaboratorResource) Read(ctx context.Context, req resource.ReadReques
 func (r *collaboratorResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer un(trace(ctx, "Update collaborator resource"))
 
-	var (
-		repo repositoryResourceModel
-		data collaboratorResourceModel
-	)
+	var data collaboratorResourceModel
 
 	// Read Terraform plan data into model
-	diags := req.Plan.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
-				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
-
+	// Resolve the repository named by the plan
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Update collaborator", map[string]any{
-		"owner":        repo.Owner.ValueString(),
-		"repo":         repo.Name.ValueString(),
+		"owner":        owner,
+		"repo":         repo,
 		"collaborator": data.User.ValueString(),
 		"permission":   data.Permission.ValueString(),
 	})
@@ -473,7 +418,7 @@ func (r *collaboratorResource) Update(ctx context.Context, req resource.UpdateRe
 	opts := forgejo.AddCollaboratorOption{Permission: &am}
 
 	// Validate API request body
-	err = opts.Validate()
+	err := opts.Validate()
 	if err != nil {
 		resp.Diagnostics.AddError("Input validation error", err.Error())
 
@@ -482,9 +427,9 @@ func (r *collaboratorResource) Update(ctx context.Context, req resource.UpdateRe
 
 	// Use Forgejo client to update existing collaborator
 	accessMu.Lock()
-	res, err = r.client.AddCollaborator(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+	res, err := r.client.AddCollaborator(
+		owner,
+		repo,
 		data.User.ValueString(),
 		opts,
 	)
@@ -502,16 +447,16 @@ func (r *collaboratorResource) Update(ctx context.Context, req resource.UpdateRe
 			case 403:
 				msg = fmt.Sprintf(
 					"Collaborator with user %s repo %s and name %s forbidden: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					data.User.String(),
 					err,
 				)
 			case 404:
 				msg = fmt.Sprintf(
 					"Collaborator with user %s repo %s and name %s not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					data.User.String(),
 					err,
 				)
@@ -526,6 +471,9 @@ func (r *collaboratorResource) Update(ctx context.Context, req resource.UpdateRe
 		return
 	}
 
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -535,59 +483,37 @@ func (r *collaboratorResource) Update(ctx context.Context, req resource.UpdateRe
 func (r *collaboratorResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	defer un(trace(ctx, "Delete collaborator resource"))
 
-	var (
-		repo repositoryResourceModel
-		data collaboratorResourceModel
-	)
+	var data collaboratorResourceModel
 
 	// Read Terraform prior state data into the model
-	diags := req.State.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
-				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
-
+	// Resolve the repository the resource belongs to
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	if !found {
+		// The repository is gone, and the collaborator with it
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Delete collaborator", map[string]any{
-		"owner":        repo.Owner.ValueString(),
-		"repo":         repo.Name.ValueString(),
+		"owner":        owner,
+		"repo":         repo,
 		"collaborator": data.User.ValueString(),
 	})
 
 	// Use Forgejo client to delete existing collaborator
 	accessMu.Lock()
-	res, err = r.client.DeleteCollaborator(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+	res, err := r.client.DeleteCollaborator(
+		owner,
+		repo,
 		data.User.ValueString(),
 	)
 	accessMu.Unlock()
@@ -604,8 +530,8 @@ func (r *collaboratorResource) Delete(ctx context.Context, req resource.DeleteRe
 			case 404:
 				msg = fmt.Sprintf(
 					"Collaborator with user %s repo %s and name %s not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					data.User.String(),
 					err,
 				)

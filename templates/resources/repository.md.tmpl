@@ -33,6 +33,15 @@ description: |-
 
 {{ .SchemaMarkdown | trimspace }}
 
+## Renaming and Transferring
+
+Changing `name` renames the repository in place. Changing `owner` never destroys the repository either:
+
+- If the owner itself was renamed (for example a `forgejo_organization` whose `name` changed), the repository simply follows.
+- Otherwise the repository is transferred to the new owner. The account used by the provider must be allowed to create repositories for the new owner; if Forgejo instead leaves the transfer pending for the new owner to accept, the apply fails with an explanatory error.
+
+Resources inside the repository (branch rules, labels, webhooks, deploy keys, ...) reference it with `repository = forgejo_repository.example.full_name` and are updated in place when the repository is renamed or transferred.
+
 ## Import
 
 Repository can be imported using the owner and repository name separated by a colon. Format: `owner:repo_name`

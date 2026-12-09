@@ -27,19 +27,17 @@ resource "forgejo_user" "test" {
 	password = "passw0rd"
 }
 resource "forgejo_collaborator" "test" {
-	repository_id = forgejo_repository.test.id
-	user          = forgejo_user.test.login
-	permission    = "read"
+	repository = forgejo_repository.test.full_name
+	user       = forgejo_user.test.login
+	permission = "read"
 }
 data "forgejo_collaborator" "test" {
-	owner      = forgejo_repository.test.owner
-	repository = forgejo_repository.test.name
+	repository = forgejo_repository.test.full_name
 	user       = forgejo_user.test.login
 }
 `,
 				ConfigStateChecks: []statecheck.StateCheck{
-					statecheck.ExpectKnownValue("data.forgejo_collaborator.test", tfjsonpath.New("owner"), knownvalue.NotNull()),
-					statecheck.ExpectKnownValue("data.forgejo_collaborator.test", tfjsonpath.New("repository"), knownvalue.NotNull()),
+					statecheck.ExpectKnownValue("data.forgejo_collaborator.test", tfjsonpath.New("repository"), knownvalue.StringExact("tfadmin/test_repo")),
 					statecheck.ExpectKnownValue("data.forgejo_collaborator.test", tfjsonpath.New("user"), knownvalue.StringExact("tftest")),
 					statecheck.ExpectKnownValue("data.forgejo_collaborator.test", tfjsonpath.New("permission"), knownvalue.StringRegexp(regexp.MustCompile("^read|write|admin$"))),
 				},

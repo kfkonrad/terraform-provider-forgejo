@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -24,10 +25,11 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource                = &repositoryBranchRuleResource{}
-	_ resource.ResourceWithConfigure   = &repositoryBranchRuleResource{}
-	_ resource.ResourceWithImportState = &repositoryBranchRuleResource{}
-	_ resource.ResourceWithModifyPlan  = &repositoryBranchRuleResource{}
+	_ resource.Resource                 = &repositoryBranchRuleResource{}
+	_ resource.ResourceWithConfigure    = &repositoryBranchRuleResource{}
+	_ resource.ResourceWithImportState  = &repositoryBranchRuleResource{}
+	_ resource.ResourceWithModifyPlan   = &repositoryBranchRuleResource{}
+	_ resource.ResourceWithUpgradeState = &repositoryBranchRuleResource{}
 )
 
 // repositoryBranchRuleResource is the resource implementation.
@@ -38,6 +40,7 @@ type repositoryBranchRuleResource struct {
 // repositoryBranchRuleResourceModel maps the resource schema data.
 type repositoryBranchRuleResourceModel struct {
 	Repository                    types.String `tfsdk:"repository"`
+	RepositoryID                  types.Int64  `tfsdk:"repository_id"`
 	Owner                         types.String `tfsdk:"owner"`
 	ProtectedBranchPattern        types.String `tfsdk:"protected_branch_pattern"`
 	BranchName                    types.String `tfsdk:"branch_name"`
@@ -67,9 +70,10 @@ type repositoryBranchRuleResourceModel struct {
 }
 
 // from converts the Forgejo BranchProtection API response to the Terraform model.
-func (m *repositoryBranchRuleResourceModel) from(bp *forgejo.BranchProtection, repository, owner string) {
-	m.Repository = types.StringValue(repository)
-	m.Owner = types.StringValue(owner)
+func (m *repositoryBranchRuleResourceModel) from(bp *forgejo.BranchProtection, rep *forgejo.Repository) {
+	m.Repository = repositoryRefValue(m.Repository, rep)
+	m.RepositoryID = types.Int64Value(rep.ID)
+	m.Owner = types.StringValue(rep.Owner.UserName)
 	m.ProtectedBranchPattern = types.StringValue(bp.RuleName)
 	m.BranchName = types.StringValue(bp.BranchName)
 	m.EnablePush = types.BoolValue(bp.EnablePush)
@@ -255,20 +259,6 @@ func (m *repositoryBranchRuleResourceModel) toEditOption(ctx context.Context) (f
 	return opt, nil
 }
 
-// parseRepositoryName extracts owner and repo from repository string.
-func (m *repositoryBranchRuleResourceModel) parseRepositoryName() (string, string, error) {
-	if m.Repository.IsNull() || m.Repository.IsUnknown() {
-		return "", "", nil
-	}
-
-	parts := strings.Split(m.Repository.ValueString(), "/")
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("repository must be in format 'owner/repo', got: %s", m.Repository.ValueString())
-	}
-
-	return parts[0], parts[1], nil
-}
-
 // stringSliceToSet converts a Go []string to a Terraform types.Set.
 func stringSliceToSet(s []string) types.Set {
 	if len(s) > 0 {
@@ -303,14 +293,19 @@ func (r *repositoryBranchRuleResource) Metadata(_ context.Context, req resource.
 func (r *repositoryBranchRuleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo repository branch rule resource. Manages branch protection rules for repositories.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
-			// Identification (Required, ForceNew)
+			// Identification
 			"repository": schema.StringAttribute{
-				Description: "Repository name in format 'owner/repo'.",
+				Description: repositoryRefDescription,
 				Required:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplaceIfConfigured(),
+			},
+			"repository_id": schema.Int64Attribute{
+				Description: repositoryIDDescription,
+				Computed:    true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"protected_branch_pattern": schema.StringAttribute{
@@ -485,7 +480,15 @@ func (r *repositoryBranchRuleResource) Schema(_ context.Context, _ resource.Sche
 // them without `enable_push` makes the API return values that differ from the
 // plan, which Terraform reports as "Provider produced inconsistent result after
 // apply".
+//
+// It also tells a renamed repository (update in place) from a different
+// repository (replace) when `repository` changes.
 func (r *repositoryBranchRuleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanRepositoryRef(ctx, r.client, req, resp)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	// The plan is null when the resource is being destroyed.
 	if req.Plan.Raw.IsNull() {
 		return
@@ -548,6 +551,13 @@ func (r *repositoryBranchRuleResource) Configure(_ context.Context, req resource
 	r.client = client.Client
 }
 
+// UpgradeState adds `repository_id` to state written before schema version 1.
+func (r *repositoryBranchRuleResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillRepositoryID(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *repositoryBranchRuleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create repository branch rule resource"))
@@ -560,11 +570,12 @@ func (r *repositoryBranchRuleResource) Create(ctx context.Context, req resource.
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Create repository branch rule", map[string]any{
 		"owner":   owner,
@@ -614,7 +625,7 @@ func (r *repositoryBranchRuleResource) Create(ctx context.Context, req resource.
 	// Returning an error makes Terraform skip its consistency check, while
 	// the state below still records what Forgejo actually saved.
 	data.checkDroppedAllowlists(ctx, bp, &resp.Diagnostics)
-	data.from(bp, data.Repository.ValueString(), owner)
+	data.from(bp, rep)
 
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -632,11 +643,24 @@ func (r *repositoryBranchRuleResource) Read(ctx context.Context, req resource.Re
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !found {
+		// Forgejo v15 returns 404 instead of 403 for resources the token
+		// can't see, so a missing repository is not proof that it is gone.
+		resp.Diagnostics.AddError(
+			"Unable to read repository branch rule",
+			fmt.Sprintf(
+				"Repository %s not found (or not visible to the configured token). Refusing to drop the branch rule from state.",
+				data.Repository.ValueString(),
+			),
+		)
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Read repository branch rule", map[string]any{
 		"owner":   owner,
@@ -685,7 +709,7 @@ func (r *repositoryBranchRuleResource) Read(ctx context.Context, req resource.Re
 		return
 	}
 
-	data.from(bp, data.Repository.ValueString(), owner)
+	data.from(bp, rep)
 
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -703,11 +727,12 @@ func (r *repositoryBranchRuleResource) Update(ctx context.Context, req resource.
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Update repository branch rule", map[string]any{
 		"owner":   owner,
@@ -757,7 +782,7 @@ func (r *repositoryBranchRuleResource) Update(ctx context.Context, req resource.
 	// Returning an error makes Terraform skip its consistency check, while
 	// the state below still records what Forgejo actually saved.
 	data.checkDroppedAllowlists(ctx, bp, &resp.Diagnostics)
-	data.from(bp, data.Repository.ValueString(), owner)
+	data.from(bp, rep)
 
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -775,11 +800,16 @@ func (r *repositoryBranchRuleResource) Delete(ctx context.Context, req resource.
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !found {
+		// The repository is gone, and the branch rule with it
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Delete repository branch rule", map[string]any{
 		"owner":   owner,
@@ -868,10 +898,16 @@ func (r *repositoryBranchRuleResource) ImportState(ctx context.Context, req reso
 		return
 	}
 
-	var data repositoryBranchRuleResourceModel
-	data.from(bp, fmt.Sprintf("%s/%s", owner, repo), owner)
+	rep, diags := plannedRepository(ctx, r.client, types.StringValue(fmt.Sprintf("%s/%s", owner, repo)), types.Int64Null())
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
-	diags := resp.State.Set(ctx, &data)
+	var data repositoryBranchRuleResourceModel
+	data.from(bp, rep)
+
+	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
 }
 

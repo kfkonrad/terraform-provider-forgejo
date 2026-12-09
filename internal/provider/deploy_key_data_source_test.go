@@ -30,14 +30,14 @@ resource "forgejo_repository" "test" {
 	name = "test_repo"
 }
 resource "forgejo_deploy_key" "test" {
-	repository_id = forgejo_repository.test.id
-	key           = trimspace(tls_private_key.test.public_key_openssh)
-	title         = "tftest"
-	read_only     = false
+	repository = forgejo_repository.test.full_name
+	key        = trimspace(tls_private_key.test.public_key_openssh)
+	title      = "tftest"
+	read_only  = false
 }
 data "forgejo_deploy_key" "test" {
-	repository_id = forgejo_repository.test.id
-	title         = forgejo_deploy_key.test.title
+	repository = forgejo_repository.test.full_name
+	title      = forgejo_deploy_key.test.title
 }`,
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("data.forgejo_deploy_key.test", tfjsonpath.New("created_at"), knownvalue.NotNull()),
@@ -45,7 +45,7 @@ data "forgejo_deploy_key" "test" {
 					statecheck.ExpectKnownValue("data.forgejo_deploy_key.test", tfjsonpath.New("key_id"), knownvalue.NotNull()),
 					statecheck.ExpectKnownValue("data.forgejo_deploy_key.test", tfjsonpath.New("key"), knownvalue.NotNull()),
 					statecheck.ExpectKnownValue("data.forgejo_deploy_key.test", tfjsonpath.New("read_only"), knownvalue.NotNull()),
-					statecheck.ExpectKnownValue("data.forgejo_deploy_key.test", tfjsonpath.New("repository_id"), knownvalue.NotNull()),
+					statecheck.ExpectKnownValue("data.forgejo_deploy_key.test", tfjsonpath.New("repository"), knownvalue.StringExact("tfadmin/test_repo")),
 					statecheck.ExpectKnownValue("data.forgejo_deploy_key.test", tfjsonpath.New("title"), knownvalue.StringExact("tftest")),
 					statecheck.ExpectKnownValue("data.forgejo_deploy_key.test", tfjsonpath.New("url"), knownvalue.StringRegexp(regexp.MustCompile("^http://localhost:3000/api/v1/repos/tfadmin/test_repo/keys/[0-9]+$"))),
 				},

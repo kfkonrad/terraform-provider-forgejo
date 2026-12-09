@@ -81,7 +81,7 @@ resource "forgejo_repository_tag_rule" "releases" {
 ### Required
 
 - `protected_tag_pattern` (String) Protected tag name pattern (e.g. `v*`, `release/**`).
-- `repository` (String) Repository name in format 'owner/repo'.
+- `repository` (String) Repository the resource belongs to, in the format `owner/repo`. Renaming or transferring the repository does not replace the resource; pointing it at a different repository does.
 
 ### Optional
 
@@ -93,6 +93,7 @@ resource "forgejo_repository_tag_rule" "releases" {
 - `created_at` (String) Timestamp of when the tag rule was created.
 - `id` (Number) Numeric identifier of the tag protection rule.
 - `owner` (String) Owner of the repository.
+- `repository_id` (Number) Numeric identifier of the repository. Used to tell a renamed repository from a different one.
 - `updated_at` (String) Timestamp of when the tag rule was last updated.
 
 ## Import

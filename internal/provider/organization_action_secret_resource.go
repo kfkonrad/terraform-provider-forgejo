@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -22,8 +23,10 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource              = &organizationActionSecretResource{}
-	_ resource.ResourceWithConfigure = &organizationActionSecretResource{}
+	_ resource.Resource                 = &organizationActionSecretResource{}
+	_ resource.ResourceWithConfigure    = &organizationActionSecretResource{}
+	_ resource.ResourceWithModifyPlan   = &organizationActionSecretResource{}
+	_ resource.ResourceWithUpgradeState = &organizationActionSecretResource{}
 )
 
 // organizationActionSecretResource is the resource implementation.
@@ -34,10 +37,11 @@ type organizationActionSecretResource struct {
 // organizationActionSecretResourceModel maps the resource schema data.
 // https://pkg.go.dev/codeberg.org/mvdkleijn/forgejo-sdk/forgejo/v4#CreateSecretOption
 type organizationActionSecretResourceModel struct {
-	Organization types.String `tfsdk:"organization"`
-	Name         types.String `tfsdk:"name"`
-	Data         types.String `tfsdk:"data"`
-	CreatedAt    types.String `tfsdk:"created_at"`
+	Organization   types.String `tfsdk:"organization"`
+	OrganizationID types.Int64  `tfsdk:"organization_id"`
+	Name           types.String `tfsdk:"name"`
+	Data           types.String `tfsdk:"data"`
+	CreatedAt      types.String `tfsdk:"created_at"`
 }
 
 // Metadata returns the resource type name.
@@ -49,13 +53,18 @@ func (r *organizationActionSecretResource) Metadata(_ context.Context, req resou
 func (r *organizationActionSecretResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo organization action secret resource.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
-				Description: "Name of the organization.",
+				Description: organizationRefDescription,
 				Required:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+			},
+			"organization_id": schema.Int64Attribute{
+				Description: organizationIDDescription,
+				Computed:    true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"name": schema.StringAttribute{
@@ -107,6 +116,19 @@ func (r *organizationActionSecretResource) Configure(_ context.Context, req reso
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed organization (update in place) from a different
+// organization (replace) when `organization` changes.
+func (r *organizationActionSecretResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanOrganizationRef(ctx, r.client, req, resp)
+}
+
+// UpgradeState adds `organization_id` to state written before schema version 1.
+func (r *organizationActionSecretResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillOrganizationID(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *organizationActionSecretResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create organization action secret resource"))
@@ -115,6 +137,12 @@ func (r *organizationActionSecretResource) Create(ctx context.Context, req resou
 
 	// Read Terraform plan data into model
 	diags := req.Plan.Get(ctx, &data)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	org, diags := plannedOrganization(ctx, r.client, data.Organization, data.OrganizationID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -179,6 +207,7 @@ func (r *organizationActionSecretResource) Create(ctx context.Context, req resou
 	}
 
 	data.CreatedAt = types.StringValue(secret.Created.Format(time.RFC3339))
+	data.OrganizationID = types.Int64Value(org.ID)
 
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
@@ -207,6 +236,21 @@ func (r *organizationActionSecretResource) Read(ctx context.Context, req resourc
 
 	data.CreatedAt = types.StringValue(secret.Created.Format(time.RFC3339))
 
+	if data.OrganizationID.IsNull() {
+		// State upgraded without a configured client
+		org, res, err := r.client.GetOrg(data.Organization.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError(
+				"Unable to read organization action secret",
+				lookupErrorMessage("Organization", data.Organization.ValueString(), res, err),
+			)
+
+			return
+		}
+
+		data.OrganizationID = types.Int64Value(org.ID)
+	}
+
 	/*
 	 * The secret exists, so we re-save the state from the prior state data.
 	 * This is to signal to Terraform that the resource still exists without
@@ -224,6 +268,13 @@ func (r *organizationActionSecretResource) Update(ctx context.Context, req resou
 
 	// Read Terraform plan data into model
 	diags := req.Plan.Get(ctx, &data)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// A changed organization name has to be the name of the same organization
+	org, diags := plannedOrganization(ctx, r.client, data.Organization, data.OrganizationID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -279,6 +330,8 @@ func (r *organizationActionSecretResource) Update(ctx context.Context, req resou
 
 		return
 	}
+
+	data.OrganizationID = types.Int64Value(org.ID)
 
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)

@@ -31,9 +31,9 @@ resource "forgejo_repository" "personal" {
 
 # Repository action secret
 resource "forgejo_repository_action_secret" "this" {
-  repository_id = forgejo_repository.personal.id
-  name          = "my_secret"
-  data          = "my_secret_value"
+  repository = forgejo_repository.personal.full_name
+  name       = "my_secret"
+  data       = "my_secret_value"
 }
 ```
 
@@ -44,8 +44,9 @@ resource "forgejo_repository_action_secret" "this" {
 
 - `data` (String, Sensitive) Data of the secret.
 - `name` (String) Name of the secret.
-- `repository_id` (Number) Numeric identifier of the repository.
+- `repository` (String) Repository the resource belongs to, in the format `owner/repo`. Renaming or transferring the repository does not replace the resource; pointing it at a different repository does.
 
 ### Read-Only
 
 - `created_at` (String) Time at which the secret was created.
+- `repository_id` (Number) Numeric identifier of the repository. Used to tell a renamed repository from a different one.

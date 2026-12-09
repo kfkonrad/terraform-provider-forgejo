@@ -142,7 +142,7 @@ resource "forgejo_repository_webhook" "form_encoded" {
 
 ### Required
 
-- `repository` (String) Repository name in format 'owner/repo'.
+- `repository` (String) Repository the resource belongs to, in the format `owner/repo`. Renaming or transferring the repository does not replace the resource; pointing it at a different repository does.
 - `type` (String) Type of webhook to create.
 - `url` (String) URL where payloads will be delivered.
 
@@ -160,6 +160,7 @@ resource "forgejo_repository_webhook" "form_encoded" {
 
 - `id` (Number) Numeric identifier of the webhook.
 - `owner` (String) Owner of the repository.
+- `repository_id` (Number) Numeric identifier of the repository. Used to tell a renamed repository from a different one.
 
 <a id="nestedblock--events"></a>
 ### Nested Schema for `events`

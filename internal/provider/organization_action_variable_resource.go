@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -20,9 +21,11 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource                = &organizationActionVariableResource{}
-	_ resource.ResourceWithConfigure   = &organizationActionVariableResource{}
-	_ resource.ResourceWithImportState = &organizationActionVariableResource{}
+	_ resource.Resource                 = &organizationActionVariableResource{}
+	_ resource.ResourceWithConfigure    = &organizationActionVariableResource{}
+	_ resource.ResourceWithImportState  = &organizationActionVariableResource{}
+	_ resource.ResourceWithModifyPlan   = &organizationActionVariableResource{}
+	_ resource.ResourceWithUpgradeState = &organizationActionVariableResource{}
 )
 
 // organizationActionVariableResource is the resource implementation.
@@ -32,9 +35,10 @@ type organizationActionVariableResource struct {
 
 // organizationActionVariableResourceModel maps the resource schema data.
 type organizationActionVariableResourceModel struct {
-	Organization types.String `tfsdk:"organization"`
-	Name         types.String `tfsdk:"name"`
-	Value        types.String `tfsdk:"value"`
+	Organization   types.String `tfsdk:"organization"`
+	OrganizationID types.Int64  `tfsdk:"organization_id"`
+	Name           types.String `tfsdk:"name"`
+	Value          types.String `tfsdk:"value"`
 }
 
 // Metadata returns the resource type name.
@@ -46,13 +50,18 @@ func (r *organizationActionVariableResource) Metadata(_ context.Context, req res
 func (r *organizationActionVariableResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo organization action variable resource.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
-				Description: "Name of the organization.",
+				Description: organizationRefDescription,
 				Required:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+			},
+			"organization_id": schema.Int64Attribute{
+				Description: organizationIDDescription,
+				Computed:    true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"name": schema.StringAttribute{
@@ -99,6 +108,19 @@ func (r *organizationActionVariableResource) Configure(_ context.Context, req re
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed organization (update in place) from a different
+// organization (replace) when `organization` changes.
+func (r *organizationActionVariableResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanOrganizationRef(ctx, r.client, req, resp)
+}
+
+// UpgradeState adds `organization_id` to state written before schema version 1.
+func (r *organizationActionVariableResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillOrganizationID(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *organizationActionVariableResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create organization action variable resource"))
@@ -107,6 +129,12 @@ func (r *organizationActionVariableResource) Create(ctx context.Context, req res
 
 	// Read Terraform plan data into model
 	diags := req.Plan.Get(ctx, &data)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	org, diags := plannedOrganization(ctx, r.client, data.Organization, data.OrganizationID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -170,6 +198,8 @@ func (r *organizationActionVariableResource) Create(ctx context.Context, req res
 		return
 	}
 
+	data.OrganizationID = types.Int64Value(org.ID)
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -227,6 +257,21 @@ func (r *organizationActionVariableResource) Read(ctx context.Context, req resou
 	data.Name = types.StringValue(variable.Name)
 	data.Value = types.StringValue(variable.Data)
 
+	if data.OrganizationID.IsNull() {
+		// State upgraded without a configured client, or imported
+		org, res, err := r.client.GetOrg(data.Organization.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError(
+				"Unable to read organization action variable",
+				lookupErrorMessage("Organization", data.Organization.ValueString(), res, err),
+			)
+
+			return
+		}
+
+		data.OrganizationID = types.Int64Value(org.ID)
+	}
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -240,6 +285,13 @@ func (r *organizationActionVariableResource) Update(ctx context.Context, req res
 
 	// Read Terraform plan data into model
 	diags := req.Plan.Get(ctx, &data)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// A changed organization name has to be the name of the same organization
+	org, diags := plannedOrganization(ctx, r.client, data.Organization, data.OrganizationID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -297,6 +349,8 @@ func (r *organizationActionVariableResource) Update(ctx context.Context, req res
 
 		return
 	}
+
+	data.OrganizationID = types.Int64Value(org.ID)
 
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
@@ -400,12 +454,19 @@ func (r *organizationActionVariableResource) ImportState(ctx context.Context, re
 		return
 	}
 
+	organization, diags := plannedOrganization(ctx, r.client, types.StringValue(org), types.Int64Null())
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	var data organizationActionVariableResourceModel
 	data.Organization = types.StringValue(org)
+	data.OrganizationID = types.Int64Value(organization.ID)
 	data.Name = types.StringValue(variable.Name)
 	data.Value = types.StringValue(variable.Data)
 
-	diags := resp.State.Set(ctx, &data)
+	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
 }
 

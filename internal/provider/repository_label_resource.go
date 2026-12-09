@@ -23,9 +23,11 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource                = &repositoryLabelResource{}
-	_ resource.ResourceWithConfigure   = &repositoryLabelResource{}
-	_ resource.ResourceWithImportState = &repositoryLabelResource{}
+	_ resource.Resource                 = &repositoryLabelResource{}
+	_ resource.ResourceWithConfigure    = &repositoryLabelResource{}
+	_ resource.ResourceWithImportState  = &repositoryLabelResource{}
+	_ resource.ResourceWithModifyPlan   = &repositoryLabelResource{}
+	_ resource.ResourceWithUpgradeState = &repositoryLabelResource{}
 )
 
 // repositoryLabelResource is the resource implementation.
@@ -35,24 +37,26 @@ type repositoryLabelResource struct {
 
 // repositoryLabelResourceModel maps the resource schema data.
 type repositoryLabelResourceModel struct {
-	ID          types.Int64  `tfsdk:"id"`
-	Repository  types.String `tfsdk:"repository"`
-	Owner       types.String `tfsdk:"owner"`
-	Name        types.String `tfsdk:"name"`
-	Color       types.String `tfsdk:"color"`
-	Description types.String `tfsdk:"description"`
-	Exclusive   types.Bool   `tfsdk:"exclusive"`
-	IsArchived  types.Bool   `tfsdk:"is_archived"`
-	URL         types.String `tfsdk:"url"`
+	ID           types.Int64  `tfsdk:"id"`
+	Repository   types.String `tfsdk:"repository"`
+	RepositoryID types.Int64  `tfsdk:"repository_id"`
+	Owner        types.String `tfsdk:"owner"`
+	Name         types.String `tfsdk:"name"`
+	Color        types.String `tfsdk:"color"`
+	Description  types.String `tfsdk:"description"`
+	Exclusive    types.Bool   `tfsdk:"exclusive"`
+	IsArchived   types.Bool   `tfsdk:"is_archived"`
+	URL          types.String `tfsdk:"url"`
 }
 
 // from converts the Forgejo label API response to the Terraform model.
 // Forgejo stores colors without the leading "#" — the schema validator
 // rejects the "#" form so state and config stay aligned.
-func (m *repositoryLabelResourceModel) from(l *forgejo.Label, repository, owner string) {
+func (m *repositoryLabelResourceModel) from(l *forgejo.Label, rep *forgejo.Repository) {
 	m.ID = types.Int64Value(l.ID)
-	m.Repository = types.StringValue(repository)
-	m.Owner = types.StringValue(owner)
+	m.Repository = repositoryRefValue(m.Repository, rep)
+	m.RepositoryID = types.Int64Value(rep.ID)
+	m.Owner = types.StringValue(rep.Owner.UserName)
 	m.Name = types.StringValue(l.Name)
 	m.Color = types.StringValue(strings.TrimPrefix(l.Color, "#"))
 	m.Description = types.StringValue(l.Description)
@@ -83,20 +87,6 @@ func (m *repositoryLabelResourceModel) toEditOption() forgejo.EditLabelOption {
 	}
 }
 
-// parseRepositoryName extracts owner and repo from repository string.
-func (m *repositoryLabelResourceModel) parseRepositoryName() (string, string, error) {
-	if m.Repository.IsNull() || m.Repository.IsUnknown() {
-		return "", "", nil
-	}
-
-	parts := strings.Split(m.Repository.ValueString(), "/")
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("repository must be in format 'owner/repo', got: %s", m.Repository.ValueString())
-	}
-
-	return parts[0], parts[1], nil
-}
-
 // Metadata returns the resource type name.
 func (r *repositoryLabelResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_repository_label"
@@ -106,13 +96,18 @@ func (r *repositoryLabelResource) Metadata(_ context.Context, req resource.Metad
 func (r *repositoryLabelResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo repository label resource. Manages issue/PR labels on a repository.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
 			"repository": schema.StringAttribute{
-				Description: "Repository name in format 'owner/repo'.",
+				Description: repositoryRefDescription,
 				Required:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplaceIfConfigured(),
+			},
+			"repository_id": schema.Int64Attribute{
+				Description: repositoryIDDescription,
+				Computed:    true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"name": schema.StringAttribute{
@@ -191,6 +186,19 @@ func (r *repositoryLabelResource) Configure(_ context.Context, req resource.Conf
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed repository (update in place) from a different
+// repository (replace) when `repository` changes.
+func (r *repositoryLabelResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanRepositoryRef(ctx, r.client, req, resp, "url")
+}
+
+// UpgradeState adds `repository_id` to state written before schema version 1.
+func (r *repositoryLabelResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillRepositoryID(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *repositoryLabelResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create repository label resource"))
@@ -203,11 +211,12 @@ func (r *repositoryLabelResource) Create(ctx context.Context, req resource.Creat
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Create repository label", map[string]any{
 		"owner": owner,
@@ -248,7 +257,7 @@ func (r *repositoryLabelResource) Create(ctx context.Context, req resource.Creat
 		return
 	}
 
-	data.from(label, data.Repository.ValueString(), owner)
+	data.from(label, rep)
 
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -266,11 +275,24 @@ func (r *repositoryLabelResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !found {
+		// Forgejo v15 returns 404 instead of 403 for resources the token
+		// can't see, so a missing repository is not proof that it is gone.
+		resp.Diagnostics.AddError(
+			"Unable to read repository label",
+			fmt.Sprintf(
+				"Repository %s not found (or not visible to the configured token). Refusing to drop the label from state.",
+				data.Repository.ValueString(),
+			),
+		)
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Read repository label", map[string]any{
 		"owner": owner,
@@ -316,7 +338,7 @@ func (r *repositoryLabelResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 
-	data.from(label, data.Repository.ValueString(), owner)
+	data.from(label, rep)
 
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -334,11 +356,12 @@ func (r *repositoryLabelResource) Update(ctx context.Context, req resource.Updat
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Update repository label", map[string]any{
 		"owner": owner,
@@ -379,7 +402,7 @@ func (r *repositoryLabelResource) Update(ctx context.Context, req resource.Updat
 		return
 	}
 
-	data.from(label, data.Repository.ValueString(), owner)
+	data.from(label, rep)
 
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -397,11 +420,16 @@ func (r *repositoryLabelResource) Delete(ctx context.Context, req resource.Delet
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !found {
+		// The repository is gone, and the label with it
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Delete repository label", map[string]any{
 		"owner": owner,
@@ -498,10 +526,16 @@ func (r *repositoryLabelResource) ImportState(ctx context.Context, req resource.
 		return
 	}
 
-	var data repositoryLabelResourceModel
-	data.from(label, fmt.Sprintf("%s/%s", owner, repo), owner)
+	rep, diags := plannedRepository(ctx, r.client, types.StringValue(fmt.Sprintf("%s/%s", owner, repo)), types.Int64Null())
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
-	diags := resp.State.Set(ctx, &data)
+	var data repositoryLabelResourceModel
+	data.from(label, rep)
+
+	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
 }
 

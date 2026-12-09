@@ -39,10 +39,10 @@ resource "forgejo_repository" "personal" {
 
 # Deploy key
 resource "forgejo_deploy_key" "this" {
-  repository_id = forgejo_repository.personal.id
-  key           = trimspace(tls_private_key.ed25519.public_key_openssh)
-  title         = "test_key"
-  read_only     = false
+  repository = forgejo_repository.personal.full_name
+  key        = trimspace(tls_private_key.ed25519.public_key_openssh)
+  title      = "test_key"
+  read_only  = false
 }
 ```
 
@@ -53,7 +53,7 @@ resource "forgejo_deploy_key" "this" {
 
 - `key` (String) Armored SSH key. Trailing newlines must be removed (e.g. using trimspace() function).
 - `read_only` (Boolean) Does the key have only read access?
-- `repository_id` (Number) Numeric identifier of the repository.
+- `repository` (String) Repository the resource belongs to, in the format `owner/repo`. Renaming or transferring the repository does not replace the resource; pointing it at a different repository does.
 - `title` (String) Title of the deploy key.
 
 ### Read-Only
@@ -61,4 +61,5 @@ resource "forgejo_deploy_key" "this" {
 - `created_at` (String) Time at which the deploy key was created.
 - `fingerprint` (String) Fingerprint of the deploy key.
 - `key_id` (Number) Numeric identifier of the deploy key.
+- `repository_id` (Number) Numeric identifier of the repository. Used to tell a renamed repository from a different one.
 - `url` (String) URL of the deploy key.

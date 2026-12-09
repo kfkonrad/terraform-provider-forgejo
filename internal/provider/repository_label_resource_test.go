@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-testing/compare"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -182,6 +184,104 @@ resource "forgejo_repository_label" "test" {
 					statecheck.ExpectKnownValue("forgejo_repository_label.test", tfjsonpath.New("repository"), knownvalue.StringExact("test-label-org/test_repo")),
 					statecheck.ExpectKnownValue("forgejo_repository_label.test", tfjsonpath.New("owner"), knownvalue.StringExact("test-label-org")),
 					statecheck.ExpectKnownValue("forgejo_repository_label.test", tfjsonpath.New("name"), knownvalue.StringExact("enhancement")),
+				},
+			},
+		},
+	})
+}
+
+// TestAccRepositoryLabelResource_parentRename verifies that the label follows
+// its repository through a rename of the repository and of its owner, and is
+// replaced only when it is pointed at a different repository.
+func TestAccRepositoryLabelResource_parentRename(t *testing.T) {
+	sameID := statecheck.CompareValue(compare.ValuesSame())
+	sameRepositoryID := statecheck.CompareValue(compare.ValuesSame())
+	differentID := statecheck.CompareValue(compare.ValuesDiffer())
+
+	config := func(orgName, repoName, labelRepo string) string {
+		return providerConfig + fmt.Sprintf(`
+resource "forgejo_organization" "test" {
+	name = %q
+}
+resource "forgejo_repository" "test" {
+	owner = forgejo_organization.test.name
+	name  = %q
+}
+resource "forgejo_repository" "other" {
+	owner = forgejo_organization.test.name
+	name  = "tftest-label-other"
+}
+resource "forgejo_repository_label" "test" {
+	repository = forgejo_repository.%s.full_name
+	name       = "tftest"
+	color      = "d73a4a"
+}`, orgName, repoName, labelRepo)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			// Create and Read testing
+			{
+				Config: config("tftest-label-org", "tftest-label-repo", "test"),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_label.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-label-org/tftest-label-repo")),
+					statecheck.CompareValuePairs(
+						"forgejo_repository_label.test", tfjsonpath.New("repository_id"),
+						"forgejo_repository.test", tfjsonpath.New("id"),
+						compare.ValuesSame(),
+					),
+					sameID.AddStateValue("forgejo_repository_label.test", tfjsonpath.New("id")),
+					sameRepositoryID.AddStateValue("forgejo_repository_label.test", tfjsonpath.New("repository_id")),
+					differentID.AddStateValue("forgejo_repository_label.test", tfjsonpath.New("id")),
+				},
+			},
+			// Rename the repository
+			{
+				Config: config("tftest-label-org", "tftest-label-renamed", "test"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_repository_label.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_label.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-label-org/tftest-label-renamed")),
+					sameID.AddStateValue("forgejo_repository_label.test", tfjsonpath.New("id")),
+					sameRepositoryID.AddStateValue("forgejo_repository_label.test", tfjsonpath.New("repository_id")),
+				},
+			},
+			// Rename the organization and the repository in one apply
+			{
+				Config: config("tftest-label-org-renamed", "tftest-label-repo", "test"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_repository_label.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_label.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-label-org-renamed/tftest-label-repo")),
+					statecheck.ExpectKnownValue("forgejo_repository_label.test", tfjsonpath.New("owner"), knownvalue.StringExact("tftest-label-org-renamed")),
+					sameID.AddStateValue("forgejo_repository_label.test", tfjsonpath.New("id")),
+					sameRepositoryID.AddStateValue("forgejo_repository_label.test", tfjsonpath.New("repository_id")),
+				},
+			},
+			// Point the label at a different repository
+			{
+				Config: config("tftest-label-org-renamed", "tftest-label-repo", "other"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_repository_label.test", plancheck.ResourceActionReplace),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_label.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-label-org-renamed/tftest-label-other")),
+					statecheck.CompareValuePairs(
+						"forgejo_repository_label.test", tfjsonpath.New("repository_id"),
+						"forgejo_repository.other", tfjsonpath.New("id"),
+						compare.ValuesSame(),
+					),
+					differentID.AddStateValue("forgejo_repository_label.test", tfjsonpath.New("id")),
 				},
 			},
 		},

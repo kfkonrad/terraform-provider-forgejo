@@ -25,8 +25,8 @@ resource "forgejo_repository" "personal" {
 
 # Deploy key
 resource "forgejo_deploy_key" "this" {
-  repository_id = forgejo_repository.personal.id
-  key           = trimspace(tls_private_key.ed25519.public_key_openssh)
-  title         = "test_key"
-  read_only     = false
+  repository = forgejo_repository.personal.full_name
+  key        = trimspace(tls_private_key.ed25519.public_key_openssh)
+  title      = "test_key"
+  read_only  = false
 }

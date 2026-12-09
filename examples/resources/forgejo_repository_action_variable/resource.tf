@@ -17,7 +17,7 @@ resource "forgejo_repository" "personal" {
 
 # Repository action variable
 resource "forgejo_repository_action_variable" "this" {
-  repository_id = forgejo_repository.personal.id
-  name          = "my_variable"
-  value         = "my_variable_value"
+  repository = forgejo_repository.personal.full_name
+  name       = "my_variable"
+  value      = "my_variable_value"
 }

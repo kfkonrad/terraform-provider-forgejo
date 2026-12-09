@@ -19,9 +19,11 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource                = &repositoryTagRuleResource{}
-	_ resource.ResourceWithConfigure   = &repositoryTagRuleResource{}
-	_ resource.ResourceWithImportState = &repositoryTagRuleResource{}
+	_ resource.Resource                 = &repositoryTagRuleResource{}
+	_ resource.ResourceWithConfigure    = &repositoryTagRuleResource{}
+	_ resource.ResourceWithImportState  = &repositoryTagRuleResource{}
+	_ resource.ResourceWithModifyPlan   = &repositoryTagRuleResource{}
+	_ resource.ResourceWithUpgradeState = &repositoryTagRuleResource{}
 )
 
 // repositoryTagRuleResource is the resource implementation.
@@ -33,6 +35,7 @@ type repositoryTagRuleResource struct {
 type repositoryTagRuleResourceModel struct {
 	ID                  types.Int64  `tfsdk:"id"`
 	Repository          types.String `tfsdk:"repository"`
+	RepositoryID        types.Int64  `tfsdk:"repository_id"`
 	Owner               types.String `tfsdk:"owner"`
 	ProtectedTagPattern types.String `tfsdk:"protected_tag_pattern"`
 	WhitelistUsernames  types.Set    `tfsdk:"whitelist_usernames"`
@@ -42,10 +45,11 @@ type repositoryTagRuleResourceModel struct {
 }
 
 // from converts the Forgejo TagProtection API response to the Terraform model.
-func (m *repositoryTagRuleResourceModel) from(tp *forgejo.TagProtection, repository, owner string) {
+func (m *repositoryTagRuleResourceModel) from(tp *forgejo.TagProtection, rep *forgejo.Repository) {
 	m.ID = types.Int64Value(tp.ID)
-	m.Repository = types.StringValue(repository)
-	m.Owner = types.StringValue(owner)
+	m.Repository = repositoryRefValue(m.Repository, rep)
+	m.RepositoryID = types.Int64Value(rep.ID)
+	m.Owner = types.StringValue(rep.Owner.UserName)
 	m.ProtectedTagPattern = types.StringValue(tp.NamePattern)
 	m.WhitelistUsernames = stringSliceToSet(tp.WhitelistUsernames)
 	m.WhitelistTeams = stringSliceToSet(tp.WhitelistTeams)
@@ -108,20 +112,6 @@ func (m *repositoryTagRuleResourceModel) toEditOption(ctx context.Context) (forg
 	return opt, nil
 }
 
-// parseRepositoryName extracts owner and repo from repository string.
-func (m *repositoryTagRuleResourceModel) parseRepositoryName() (string, string, error) {
-	if m.Repository.IsNull() || m.Repository.IsUnknown() {
-		return "", "", nil
-	}
-
-	parts := strings.Split(m.Repository.ValueString(), "/")
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("repository must be in format 'owner/repo', got: %s", m.Repository.ValueString())
-	}
-
-	return parts[0], parts[1], nil
-}
-
 // Metadata returns the resource type name.
 func (r *repositoryTagRuleResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_repository_tag_rule"
@@ -131,14 +121,19 @@ func (r *repositoryTagRuleResource) Metadata(_ context.Context, req resource.Met
 func (r *repositoryTagRuleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo repository tag rule resource. Manages tag protection rules for repositories.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
-			// Identification (Required, ForceNew)
+			// Identification
 			"repository": schema.StringAttribute{
-				Description: "Repository name in format 'owner/repo'.",
+				Description: repositoryRefDescription,
 				Required:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplaceIfConfigured(),
+			},
+			"repository_id": schema.Int64Attribute{
+				Description: repositoryIDDescription,
+				Computed:    true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"protected_tag_pattern": schema.StringAttribute{
@@ -209,6 +204,19 @@ func (r *repositoryTagRuleResource) Configure(_ context.Context, req resource.Co
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed repository (update in place) from a different
+// repository (replace) when `repository` changes.
+func (r *repositoryTagRuleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanRepositoryRef(ctx, r.client, req, resp)
+}
+
+// UpgradeState adds `repository_id` to state written before schema version 1.
+func (r *repositoryTagRuleResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillRepositoryID(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *repositoryTagRuleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create repository tag rule resource"))
@@ -221,11 +229,12 @@ func (r *repositoryTagRuleResource) Create(ctx context.Context, req resource.Cre
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Create repository tag rule", map[string]any{
 		"owner":   owner,
@@ -272,7 +281,7 @@ func (r *repositoryTagRuleResource) Create(ctx context.Context, req resource.Cre
 	}
 
 	plan := data
-	data.from(tp, data.Repository.ValueString(), owner)
+	data.from(tp, rep)
 	data.keepUnreportedAllowlist(ctx, tp, plan, nil)
 
 	diags = resp.State.Set(ctx, &data)
@@ -291,11 +300,24 @@ func (r *repositoryTagRuleResource) Read(ctx context.Context, req resource.ReadR
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !found {
+		// Forgejo v15 returns 404 instead of 403 for resources the token
+		// can't see, so a missing repository is not proof that it is gone.
+		resp.Diagnostics.AddError(
+			"Unable to read repository tag rule",
+			fmt.Sprintf(
+				"Repository %s not found (or not visible to the configured token). Refusing to drop the tag rule from state.",
+				data.Repository.ValueString(),
+			),
+		)
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Read repository tag rule", map[string]any{
 		"owner":   owner,
@@ -346,7 +368,7 @@ func (r *repositoryTagRuleResource) Read(ctx context.Context, req resource.ReadR
 	}
 
 	prior := data
-	data.from(tp, data.Repository.ValueString(), owner)
+	data.from(tp, rep)
 	data.keepUnreportedAllowlist(ctx, tp, prior, newAllowlistReaderLookup(r.client, owner, repo))
 
 	diags = resp.State.Set(ctx, &data)
@@ -365,11 +387,12 @@ func (r *repositoryTagRuleResource) Update(ctx context.Context, req resource.Upd
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Update repository tag rule", map[string]any{
 		"owner":   owner,
@@ -417,7 +440,7 @@ func (r *repositoryTagRuleResource) Update(ctx context.Context, req resource.Upd
 	}
 
 	plan := data
-	data.from(tp, data.Repository.ValueString(), owner)
+	data.from(tp, rep)
 	data.keepUnreportedAllowlist(ctx, tp, plan, nil)
 
 	diags = resp.State.Set(ctx, &data)
@@ -436,11 +459,16 @@ func (r *repositoryTagRuleResource) Delete(ctx context.Context, req resource.Del
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !found {
+		// The repository is gone, and the tag rule with it
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Delete repository tag rule", map[string]any{
 		"owner":   owner,
@@ -538,10 +566,16 @@ func (r *repositoryTagRuleResource) ImportState(ctx context.Context, req resourc
 		return
 	}
 
-	var data repositoryTagRuleResourceModel
-	data.from(tp, fmt.Sprintf("%s/%s", owner, repo), owner)
+	rep, diags := plannedRepository(ctx, r.client, types.StringValue(fmt.Sprintf("%s/%s", owner, repo)), types.Int64Null())
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
-	diags := resp.State.Set(ctx, &data)
+	var data repositoryTagRuleResourceModel
+	data.from(tp, rep)
+
+	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
 }
 

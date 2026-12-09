@@ -20,6 +20,6 @@ data "forgejo_repository" "user" {
 
 # Existing collaborator
 data "forgejo_collaborator" "this" {
-  repository_id = data.forgejo_repository.user.id
-  user          = "test_collaborator"
+  repository = data.forgejo_repository.user.full_name
+  user       = "test_collaborator"
 }

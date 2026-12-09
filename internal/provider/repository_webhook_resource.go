@@ -25,9 +25,11 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource                = &repositoryWebhookResource{}
-	_ resource.ResourceWithConfigure   = &repositoryWebhookResource{}
-	_ resource.ResourceWithImportState = &repositoryWebhookResource{}
+	_ resource.Resource                 = &repositoryWebhookResource{}
+	_ resource.ResourceWithConfigure    = &repositoryWebhookResource{}
+	_ resource.ResourceWithImportState  = &repositoryWebhookResource{}
+	_ resource.ResourceWithModifyPlan   = &repositoryWebhookResource{}
+	_ resource.ResourceWithUpgradeState = &repositoryWebhookResource{}
 )
 
 // repositoryWebhookResource is the resource implementation.
@@ -40,6 +42,7 @@ type repositoryWebhookResource struct {
 type repositoryWebhookResourceModel struct {
 	ID                  types.Int64  `tfsdk:"id"`
 	Repository          types.String `tfsdk:"repository"`
+	RepositoryID        types.Int64  `tfsdk:"repository_id"`
 	Owner               types.String `tfsdk:"owner"`
 	Type                types.String `tfsdk:"type"`
 	URL                 types.String `tfsdk:"url"`
@@ -196,10 +199,11 @@ func eventsModelToStringSlice(events *webhookEventsModel) []string {
 // It preserves write-only fields (secret, authorization_header) from plan/state,
 // only populates events when the block was specified, and only keeps config keys
 // that were already in the plan/state.
-func (m *repositoryWebhookResourceModel) from(hook *forgejo.Hook, repository, owner string) {
+func (m *repositoryWebhookResourceModel) from(hook *forgejo.Hook, rep *forgejo.Repository) {
 	m.ID = types.Int64Value(hook.ID)
-	m.Repository = types.StringValue(repository)
-	m.Owner = types.StringValue(owner)
+	m.Repository = repositoryRefValue(m.Repository, rep)
+	m.RepositoryID = types.Int64Value(rep.ID)
+	m.Owner = types.StringValue(rep.Owner.UserName)
 	m.Type = types.StringValue(hook.Type)
 	m.Active = types.BoolValue(hook.Active)
 
@@ -467,26 +471,6 @@ func (m *repositoryWebhookResourceModel) toEditOption() (*forgejo.EditHookOption
 	return opts, nil
 }
 
-// parseRepositoryName extracts owner and repo from repository string.
-func (m *repositoryWebhookResourceModel) parseRepositoryName() (string, string, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	if m.Repository.IsNull() || m.Repository.IsUnknown() {
-		return "", "", diags
-	}
-
-	parts := strings.Split(m.Repository.ValueString(), "/")
-	if len(parts) != 2 {
-		diags.AddError(
-			"Invalid repository format",
-			fmt.Sprintf("Repository must be in format 'owner/repo', got: %s", m.Repository.ValueString()),
-		)
-		return "", "", diags
-	}
-
-	return parts[0], parts[1], diags
-}
-
 // Metadata returns the resource type name.
 func (r *repositoryWebhookResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_repository_webhook"
@@ -496,6 +480,7 @@ func (r *repositoryWebhookResource) Metadata(_ context.Context, req resource.Met
 func (r *repositoryWebhookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo repository webhook resource.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.Int64Attribute{
@@ -506,10 +491,14 @@ func (r *repositoryWebhookResource) Schema(_ context.Context, _ resource.SchemaR
 				},
 			},
 			"repository": schema.StringAttribute{
-				Description: "Repository name in format 'owner/repo'.",
+				Description: repositoryRefDescription,
 				Required:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplaceIfConfigured(),
+			},
+			"repository_id": schema.Int64Attribute{
+				Description: repositoryIDDescription,
+				Computed:    true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"owner": schema.StringAttribute{
@@ -753,6 +742,19 @@ func (r *repositoryWebhookResource) Configure(_ context.Context, req resource.Co
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed repository (update in place) from a different
+// repository (replace) when `repository` changes.
+func (r *repositoryWebhookResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanRepositoryRef(ctx, r.client, req, resp)
+}
+
+// UpgradeState adds `repository_id` to state written before schema version 1.
+func (r *repositoryWebhookResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillRepositoryID(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *repositoryWebhookResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create repository webhook resource"))
@@ -766,12 +768,13 @@ func (r *repositoryWebhookResource) Create(ctx context.Context, req resource.Cre
 		return
 	}
 
-	// Parse repository name to get owner and repo
-	owner, repo, diags := data.parseRepositoryName()
+	// Look up the repository named by the plan
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Create repository webhook", map[string]any{
 		"owner": owner,
@@ -832,7 +835,7 @@ func (r *repositoryWebhookResource) Create(ctx context.Context, req resource.Cre
 	}
 
 	// Map response body to model
-	data.from(hook, data.Repository.ValueString(), owner)
+	data.from(hook, rep)
 
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
@@ -852,12 +855,25 @@ func (r *repositoryWebhookResource) Read(ctx context.Context, req resource.ReadR
 		return
 	}
 
-	// Parse repository name to get owner and repo
-	owner, repo, diags := data.parseRepositoryName()
+	// Look up the repository the webhook belongs to
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !found {
+		resp.Diagnostics.AddError(
+			"Unable to read repository webhook",
+			fmt.Sprintf(
+				"Repository %s of webhook with id %d not found",
+				data.Repository.ValueString(),
+				data.ID.ValueInt64(),
+			),
+		)
+
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Read repository webhook", map[string]any{
 		"owner":      owner,
@@ -895,7 +911,7 @@ func (r *repositoryWebhookResource) Read(ctx context.Context, req resource.ReadR
 	}
 
 	// Map response body to model
-	data.from(hook, data.Repository.ValueString(), owner)
+	data.from(hook, rep)
 
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
@@ -915,12 +931,13 @@ func (r *repositoryWebhookResource) Update(ctx context.Context, req resource.Upd
 		return
 	}
 
-	// Parse repository name to get owner and repo
-	owner, repo, diags := data.parseRepositoryName()
+	// Look up the repository named by the plan
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Update repository webhook", map[string]any{
 		"owner":      owner,
@@ -982,7 +999,7 @@ func (r *repositoryWebhookResource) Update(ctx context.Context, req resource.Upd
 	}
 
 	// Map response body to model
-	data.from(hook, data.Repository.ValueString(), owner)
+	data.from(hook, rep)
 
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
@@ -1002,12 +1019,17 @@ func (r *repositoryWebhookResource) Delete(ctx context.Context, req resource.Del
 		return
 	}
 
-	// Parse repository name to get owner and repo
-	owner, repo, diags := data.parseRepositoryName()
+	// Look up the repository the webhook belongs to
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !found {
+		// The repository is gone, and the webhook with it
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Delete repository webhook", map[string]any{
 		"owner":      owner,
@@ -1115,14 +1137,21 @@ func (r *repositoryWebhookResource) ImportState(ctx context.Context, req resourc
 		return
 	}
 
+	// Look up the repository to record its ID
+	rep, diags := plannedRepository(ctx, r.client, types.StringValue(fmt.Sprintf("%s/%s", owner, repo)), types.Int64Null())
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	// Initialize state model with fetched data.
 	// Pre-set Events to non-null so from() will populate it from the API.
 	var data repositoryWebhookResourceModel
 	data.Events = eventsFromHook(nil)
-	data.from(hook, fmt.Sprintf("%s/%s", owner, repo), owner)
+	data.from(hook, rep)
 
 	// Save the imported state
-	diags := resp.State.Set(ctx, &data)
+	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
 }
 

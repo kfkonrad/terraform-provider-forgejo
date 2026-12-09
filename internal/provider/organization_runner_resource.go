@@ -6,6 +6,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -16,8 +17,10 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource              = &organizationRunnerResource{}
-	_ resource.ResourceWithConfigure = &organizationRunnerResource{}
+	_ resource.Resource                 = &organizationRunnerResource{}
+	_ resource.ResourceWithConfigure    = &organizationRunnerResource{}
+	_ resource.ResourceWithModifyPlan   = &organizationRunnerResource{}
+	_ resource.ResourceWithUpgradeState = &organizationRunnerResource{}
 )
 
 // organizationRunnerResource is the resource implementation.
@@ -27,8 +30,9 @@ type organizationRunnerResource struct {
 
 // organizationRunnerResourceModel maps the resource schema data.
 type organizationRunnerResourceModel struct {
-	Organization types.String `tfsdk:"organization"`
-	Token        types.String `tfsdk:"token"`
+	Organization   types.String `tfsdk:"organization"`
+	OrganizationID types.Int64  `tfsdk:"organization_id"`
+	Token          types.String `tfsdk:"token"`
 }
 
 // Metadata returns the resource type name.
@@ -43,13 +47,18 @@ func (r *organizationRunnerResource) Schema(_ context.Context, _ resource.Schema
 			"Fetches a registration token at organization scope on create and stores it in state. " +
 			"The token is single-use: pass it to a runner daemon to register. " +
 			"Tokens are not re-fetched on read or revoked on delete — taint the resource to obtain a fresh token.",
+		Version: 1,
 
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
-				Description: "Name of the organization.",
+				Description: organizationRefDescription,
 				Required:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+			},
+			"organization_id": schema.Int64Attribute{
+				Description: organizationIDDescription,
+				Computed:    true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"token": schema.StringAttribute{
@@ -86,6 +95,20 @@ func (r *organizationRunnerResource) Configure(_ context.Context, req resource.C
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed organization (update in place) from a different
+// organization (replace) when `organization` changes. The registration token
+// does not depend on the name of the organization and is kept on a rename.
+func (r *organizationRunnerResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanOrganizationRef(ctx, r.client, req, resp)
+}
+
+// UpgradeState adds `organization_id` to state written before schema version 1.
+func (r *organizationRunnerResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillOrganizationID(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *organizationRunnerResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create organization runner resource"))
@@ -93,6 +116,12 @@ func (r *organizationRunnerResource) Create(ctx context.Context, req resource.Cr
 	var data organizationRunnerResourceModel
 
 	diags := req.Plan.Get(ctx, &data)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	organization, diags := plannedOrganization(ctx, r.client, data.Organization, data.OrganizationID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -134,6 +163,7 @@ func (r *organizationRunnerResource) Create(ctx context.Context, req resource.Cr
 		return
 	}
 
+	data.OrganizationID = types.Int64Value(organization.ID)
 	data.Token = types.StringValue(token.Token)
 
 	diags = resp.State.Set(ctx, &data)
@@ -142,8 +172,8 @@ func (r *organizationRunnerResource) Create(ctx context.Context, req resource.Cr
 
 // Read refreshes the Terraform state with the latest data.
 // The registration token endpoint always returns a fresh token, so we cannot
-// verify the stored token without rotating it; Read is a no-op that preserves
-// existing state.
+// verify the stored token without rotating it; Read preserves existing state.
+// It only adds `organization_id` where state does not have it yet.
 func (r *organizationRunnerResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	defer un(trace(ctx, "Read organization runner resource"))
 
@@ -154,13 +184,34 @@ func (r *organizationRunnerResource) Read(ctx context.Context, req resource.Read
 		return
 	}
 
+	if data.OrganizationID.IsNull() {
+		// State upgraded without a configured client
+		org, res, err := r.client.GetOrg(data.Organization.ValueString())
+		switch {
+		case isNotFound(res, err):
+			// Read never checked the organization; keep the state as it is
+			tflog.Warn(ctx, "Organization not found, leaving organization_id unset", map[string]any{
+				"organization": data.Organization.ValueString(),
+			})
+		case err != nil:
+			resp.Diagnostics.AddError(
+				"Unable to read organization runner",
+				lookupErrorMessage("Organization", data.Organization.ValueString(), res, err),
+			)
+
+			return
+		default:
+			data.OrganizationID = types.Int64Value(org.ID)
+		}
+	}
+
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
 }
 
-// Update is a no-op: every configurable attribute is ForceNew and computed
-// attributes are populated by Create. This handler exists to satisfy the
-// resource.Resource interface.
+// Update follows a renamed organization: the only change that reaches it is a
+// new name for the organization the token was issued for. Nothing changes on
+// the server, the registration token stays the same.
 func (r *organizationRunnerResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer un(trace(ctx, "Update organization runner resource"))
 
@@ -170,6 +221,20 @@ func (r *organizationRunnerResource) Update(ctx context.Context, req resource.Up
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	// A changed organization name has to be the name of the same organization
+	org, diags := plannedOrganization(ctx, r.client, data.Organization, data.OrganizationID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	tflog.Info(ctx, "Update organization runner", map[string]any{
+		"organization":    data.Organization.ValueString(),
+		"organization_id": org.ID,
+	})
+
+	data.OrganizationID = types.Int64Value(org.ID)
 
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)

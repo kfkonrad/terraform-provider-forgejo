@@ -5,8 +5,10 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-testing/compare"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -278,6 +280,100 @@ resource "forgejo_repository_branch_rule" "test" {
 			{
 				Config:      config(true, `["tfadmin", forgejo_user.outsider.login]`),
 				ExpectError: regexp.MustCompile(`(?s)Forgejo did not save "branchruleoutsider" in\s+"merge_whitelist_usernames"`),
+			},
+		},
+	})
+}
+
+// TestAccRepositoryBranchRuleResource_parentRename verifies that the branch rule follows
+// its repository through a rename of the repository and of its owner, and is
+// replaced only when it is pointed at a different repository.
+func TestAccRepositoryBranchRuleResource_parentRename(t *testing.T) {
+	sameRepositoryID := statecheck.CompareValue(compare.ValuesSame())
+
+	config := func(orgName, repoName, childRepo string) string {
+		return providerConfig + fmt.Sprintf(`
+resource "forgejo_organization" "test" {
+	name = %q
+}
+resource "forgejo_repository" "test" {
+	owner = forgejo_organization.test.name
+	name  = %q
+	auto_init = true
+}
+resource "forgejo_repository" "other" {
+	owner = forgejo_organization.test.name
+	name  = "tftest-brule-other"
+	auto_init = true
+}
+resource "forgejo_repository_branch_rule" "test" {
+	repository = forgejo_repository.%s.full_name
+	protected_branch_pattern = "main"
+	enable_push              = true
+}`, orgName, repoName, childRepo)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			// Create and Read testing
+			{
+				Config: config("tftest-brule-org", "tftest-brule-repo", "test"),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_branch_rule.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-brule-org/tftest-brule-repo")),
+					statecheck.ExpectKnownValue("forgejo_repository_branch_rule.test", tfjsonpath.New("owner"), knownvalue.StringExact("tftest-brule-org")),
+					statecheck.CompareValuePairs(
+						"forgejo_repository_branch_rule.test", tfjsonpath.New("repository_id"),
+						"forgejo_repository.test", tfjsonpath.New("id"),
+						compare.ValuesSame(),
+					),
+					sameRepositoryID.AddStateValue("forgejo_repository_branch_rule.test", tfjsonpath.New("repository_id")),
+				},
+			},
+			// Rename the repository
+			{
+				Config: config("tftest-brule-org", "tftest-brule-renamed", "test"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_repository_branch_rule.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_branch_rule.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-brule-org/tftest-brule-renamed")),
+					sameRepositoryID.AddStateValue("forgejo_repository_branch_rule.test", tfjsonpath.New("repository_id")),
+				},
+			},
+			// Rename the organization and the repository in one apply
+			{
+				Config: config("tftest-brule-org-renamed", "tftest-brule-repo", "test"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_repository_branch_rule.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_branch_rule.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-brule-org-renamed/tftest-brule-repo")),
+					statecheck.ExpectKnownValue("forgejo_repository_branch_rule.test", tfjsonpath.New("owner"), knownvalue.StringExact("tftest-brule-org-renamed")),
+					sameRepositoryID.AddStateValue("forgejo_repository_branch_rule.test", tfjsonpath.New("repository_id")),
+				},
+			},
+			// Point the branch rule at a different repository
+			{
+				Config: config("tftest-brule-org-renamed", "tftest-brule-repo", "other"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_repository_branch_rule.test", plancheck.ResourceActionReplace),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_branch_rule.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-brule-org-renamed/tftest-brule-other")),
+					statecheck.CompareValuePairs(
+						"forgejo_repository_branch_rule.test", tfjsonpath.New("repository_id"),
+						"forgejo_repository.other", tfjsonpath.New("id"),
+						compare.ValuesSame(),
+					),
+				},
 			},
 		},
 	})

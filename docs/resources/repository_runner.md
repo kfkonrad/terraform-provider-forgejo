@@ -48,9 +48,10 @@ output "runner_token" {
 
 ### Required
 
-- `repository` (String) Repository name in format 'owner/repo'.
+- `repository` (String) Repository the resource belongs to, in the format `owner/repo`. Renaming or transferring the repository does not replace the resource; pointing it at a different repository does.
 
 ### Read-Only
 
 - `owner` (String) Owner of the repository.
+- `repository_id` (Number) Numeric identifier of the repository. Used to tell a renamed repository from a different one.
 - `token` (String, Sensitive) Runner registration token. Hand to a runner daemon (e.g. via Kubernetes secret or systemd EnvironmentFile).

@@ -44,5 +44,9 @@ resource "forgejo_organization_action_variable" "this" {
 ### Required
 
 - `name` (String) Name of the variable. Must contain only uppercase letters, digits, and underscores, and start with a letter.
-- `organization` (String) Name of the organization.
+- `organization` (String) Name of the organization the resource belongs to. Renaming the organization does not replace the resource; pointing it at a different organization does.
 - `value` (String) Value of the variable.
+
+### Read-Only
+
+- `organization_id` (Number) Numeric identifier of the organization. Used to tell a renamed organization from a different one.

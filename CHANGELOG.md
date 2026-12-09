@@ -1,7 +1,17 @@
 ## Unreleased
 
+BREAKING CHANGES:
+
+- `forgejo_deploy_key`, `forgejo_collaborator`, `forgejo_repository_action_secret`, `forgejo_repository_action_variable`: the repository is now referenced by name with the required `repository` attribute (`owner/repo`, usually `forgejo_repository.example.full_name`), like all other repository resources. `repository_id` is computed and can no longer be set. Replace `repository_id = forgejo_repository.example.id` with `repository = forgejo_repository.example.full_name` in your configuration; existing state is upgraded automatically and the resources are not recreated
+- `forgejo_deploy_key` and `forgejo_collaborator` data sources: the repository is now referenced with the required `repository` attribute in the format `owner/repo`, like the resources. This replaces `repository_id` on the `forgejo_deploy_key` data source and the separate `owner` and `repository` (name only) attributes on the `forgejo_collaborator` data source
+- `forgejo_repository_action_variable`: the import ID format changed from `repository_id:variable_name` to `owner:repo:variable_name`
+- `forgejo_repository`: changing `owner` no longer destroys and recreates the repository. If the owner was renamed, the repository follows; otherwise it is transferred to the new owner
+
 FEATURES:
 
+- `forgejo_organization`: changing `name` renames the organization in place instead of destroying and recreating it. Requires Forgejo 11 or newer ([documentation](docs/resources/organization.md))
+- Resources inside a repository or an organization are no longer replaced when their repository or organization is renamed, or the repository is transferred. They keep the numeric ID of their parent in the new computed `repository_id` or `organization_id` attribute and are replaced only if `repository` or `organization` names a different repository or organization. Applies to `forgejo_repository_branch_rule`, `forgejo_repository_tag_rule`, `forgejo_repository_label`, `forgejo_repository_webhook`, `forgejo_repository_runner`, `forgejo_deploy_key`, `forgejo_collaborator`, `forgejo_repository_action_secret`, `forgejo_repository_action_variable`, `forgejo_team`, `forgejo_organization_action_secret`, `forgejo_organization_action_variable` and `forgejo_organization_runner`
+- `forgejo_repository`: `full_name` is known in the plan when the repository is renamed or moved to another owner
 - `forgejo_repository`: new optional `default_delete_branch_after_merge` attribute to delete pull request branches after merge by default. Defaults to `false`. Write-only like `allow_manual_merge`: the value is sent to Forgejo but not read back, so changes made outside of OpenTofu are not detected ([documentation](docs/resources/repository.md))
 - `forgejo_access_token`: support API token authentication. When the provider authenticates with `api_token`, tokens are managed through the admin API (`/admin/users/{username}/tokens`), so tokens for any user can be created without basic auth. Requires Forgejo 16 or newer and a site administrator token with the `write:admin` scope ([documentation](docs/resources/access_token.md))
 
@@ -14,6 +24,7 @@ BUG FIXES:
 DEPENDENCIES:
 
 - `forgejo_access_token` uses the Forgejo SDK for all API calls again instead of raw HTTP requests; requires an SDK release with admin access token routes and the `repositories` token option
+- Renaming organizations requires an SDK release with `RenameOrg`
 - Run acceptance tests against Forgejo 15 and 17; the local test environment defaults to Forgejo 17 and can be changed with `FORGEJO_VERSION`
 
 ## 0.13.1 (November 10, 2026)

@@ -17,7 +17,7 @@ resource "forgejo_repository" "personal" {
 
 # Repository action secret
 resource "forgejo_repository_action_secret" "this" {
-  repository_id = forgejo_repository.personal.id
-  name          = "my_secret"
-  data          = "my_secret_value"
+  repository = forgejo_repository.personal.full_name
+  name       = "my_secret"
+  data       = "my_secret_value"
 }

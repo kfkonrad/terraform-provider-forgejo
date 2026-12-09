@@ -105,7 +105,7 @@ resource "forgejo_repository_branch_rule" "strict" {
 ### Required
 
 - `protected_branch_pattern` (String) Protected branch name pattern (e.g. `main`, `release/**`).
-- `repository` (String) Repository name in format 'owner/repo'.
+- `repository` (String) Repository the resource belongs to, in the format `owner/repo`. Renaming or transferring the repository does not replace the resource; pointing it at a different repository does.
 
 ### Optional
 
@@ -136,6 +136,7 @@ resource "forgejo_repository_branch_rule" "strict" {
 - `branch_name` (String) The branch name matched by this rule.
 - `created_at` (String) Timestamp of when the branch rule was created.
 - `owner` (String) Owner of the repository.
+- `repository_id` (Number) Numeric identifier of the repository. Used to tell a renamed repository from a different one.
 - `updated_at` (String) Timestamp of when the branch rule was last updated.
 
 ## Import

@@ -32,7 +32,7 @@ resource "forgejo_user" "test" {
 
 # Collaborator
 resource "forgejo_collaborator" "admin" {
-  repository_id = forgejo_repository.org.id
-  user          = forgejo_user.test.login
-  permission    = "admin"
+  repository = forgejo_repository.org.full_name
+  user       = forgejo_user.test.login
+  permission = "admin"
 }

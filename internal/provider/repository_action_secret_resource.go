@@ -23,8 +23,10 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource              = &repositoryActionSecretResource{}
-	_ resource.ResourceWithConfigure = &repositoryActionSecretResource{}
+	_ resource.Resource                 = &repositoryActionSecretResource{}
+	_ resource.ResourceWithConfigure    = &repositoryActionSecretResource{}
+	_ resource.ResourceWithModifyPlan   = &repositoryActionSecretResource{}
+	_ resource.ResourceWithUpgradeState = &repositoryActionSecretResource{}
 )
 
 // repositoryActionSecretResource is the resource implementation.
@@ -35,6 +37,7 @@ type repositoryActionSecretResource struct {
 // repositoryActionSecretResourceModel maps the resource schema data.
 // https://pkg.go.dev/codeberg.org/mvdkleijn/forgejo-sdk/forgejo/v4#CreateSecretOption
 type repositoryActionSecretResourceModel struct {
+	Repository   types.String `tfsdk:"repository"`
 	RepositoryID types.Int64  `tfsdk:"repository_id"`
 	Name         types.String `tfsdk:"name"`
 	Data         types.String `tfsdk:"data"`
@@ -50,13 +53,18 @@ func (r *repositoryActionSecretResource) Metadata(_ context.Context, req resourc
 func (r *repositoryActionSecretResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo repository action secret resource.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
-			"repository_id": schema.Int64Attribute{
-				Description: "Numeric identifier of the repository.",
+			"repository": schema.StringAttribute{
+				Description: repositoryRefDescription,
 				Required:    true,
+			},
+			"repository_id": schema.Int64Attribute{
+				Description: repositoryIDDescription,
+				Computed:    true,
 				PlanModifiers: []planmodifier.Int64{
-					int64planmodifier.RequiresReplace(),
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"name": schema.StringAttribute{
@@ -108,55 +116,42 @@ func (r *repositoryActionSecretResource) Configure(_ context.Context, req resour
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed repository (update in place) from a different
+// repository (replace) when `repository` changes.
+func (r *repositoryActionSecretResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanRepositoryRef(ctx, r.client, req, resp)
+}
+
+// UpgradeState adds `repository` to state written before schema version 1.
+func (r *repositoryActionSecretResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillRepositoryName(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *repositoryActionSecretResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create repository action secret resource"))
 
-	var (
-		repo repositoryResourceModel
-		data repositoryActionSecretResourceModel
-	)
+	var data repositoryActionSecretResourceModel
 
 	// Read Terraform plan data into model
-	diags := req.Plan.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
-				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
-
+	// Resolve the repository named by the plan
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Create repository action secret", map[string]any{
-		"user": repo.Owner.ValueString(),
-		"repo": repo.Name.ValueString(),
+		"user": owner,
+		"repo": repo,
 		"name": data.Name.ValueString(),
 	})
 
@@ -167,7 +162,7 @@ func (r *repositoryActionSecretResource) Create(ctx context.Context, req resourc
 	}
 
 	// Validate API request body
-	err = opts.Validate()
+	err := opts.Validate()
 	if err != nil {
 		resp.Diagnostics.AddError("Input validation error", err.Error())
 
@@ -175,9 +170,9 @@ func (r *repositoryActionSecretResource) Create(ctx context.Context, req resourc
 	}
 
 	// Use Forgejo client to create new repository action secret
-	res, err = r.client.CreateRepoActionSecret(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+	res, err := r.client.CreateRepoActionSecret(
+		owner,
+		repo,
 		opts,
 	)
 	if err != nil {
@@ -195,8 +190,8 @@ func (r *repositoryActionSecretResource) Create(ctx context.Context, req resourc
 			case 404:
 				msg = fmt.Sprintf(
 					"Repository with owner %s and name %s not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					err,
 				)
 			default:
@@ -211,8 +206,8 @@ func (r *repositoryActionSecretResource) Create(ctx context.Context, req resourc
 	// Use Forgejo client to get repository action secret
 	secret, diags := r.getSecret(
 		ctx,
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+		owner,
+		repo,
 		&data,
 	)
 	resp.Diagnostics.Append(diags...)
@@ -221,6 +216,9 @@ func (r *repositoryActionSecretResource) Create(ctx context.Context, req resourc
 	}
 
 	data.CreatedAt = types.StringValue(secret.Created.Format(time.RFC3339))
+
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
 
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
@@ -231,53 +229,38 @@ func (r *repositoryActionSecretResource) Create(ctx context.Context, req resourc
 func (r *repositoryActionSecretResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	defer un(trace(ctx, "Read repository action secret resource"))
 
-	var (
-		repo repositoryResourceModel
-		data repositoryActionSecretResourceModel
-	)
+	var data repositoryActionSecretResourceModel
 
 	// Read Terraform prior state data into the model
-	diags := req.State.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
+	// Resolve the repository the resource belongs to
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !found {
+		resp.Diagnostics.AddError(
+			"Unable to get repository by id",
+			fmt.Sprintf(
+				"Repository with id %d not found.",
 				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
+			),
+		)
 
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	// Use Forgejo client to get repository action secret
 	secret, diags := r.getSecret(
 		ctx,
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+		owner,
+		repo,
 		&data,
 	)
 	resp.Diagnostics.Append(diags...)
@@ -286,6 +269,8 @@ func (r *repositoryActionSecretResource) Read(ctx context.Context, req resource.
 	}
 
 	data.CreatedAt = types.StringValue(secret.Created.Format(time.RFC3339))
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
 
 	/*
 	 * The secret exists, so we re-save the state from the prior state data.
@@ -300,51 +285,25 @@ func (r *repositoryActionSecretResource) Read(ctx context.Context, req resource.
 func (r *repositoryActionSecretResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer un(trace(ctx, "Update repository action secret resource"))
 
-	var (
-		repo repositoryResourceModel
-		data repositoryActionSecretResourceModel
-	)
+	var data repositoryActionSecretResourceModel
 
 	// Read Terraform plan data into model
-	diags := req.Plan.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
-				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
-
+	// Resolve the repository named by the plan
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Update repository action secret", map[string]any{
-		"user": repo.Owner.ValueString(),
-		"repo": repo.Name.ValueString(),
+		"user": owner,
+		"repo": repo,
 		"name": data.Name.ValueString(),
 	})
 
@@ -355,7 +314,7 @@ func (r *repositoryActionSecretResource) Update(ctx context.Context, req resourc
 	}
 
 	// Validate API request body
-	err = opts.Validate()
+	err := opts.Validate()
 	if err != nil {
 		resp.Diagnostics.AddError("Input validation error", err.Error())
 
@@ -363,9 +322,9 @@ func (r *repositoryActionSecretResource) Update(ctx context.Context, req resourc
 	}
 
 	// Use Forgejo client to update repository action secret
-	res, err = r.client.CreateRepoActionSecret(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+	res, err := r.client.CreateRepoActionSecret(
+		owner,
+		repo,
 		opts,
 	)
 	if err != nil {
@@ -383,8 +342,8 @@ func (r *repositoryActionSecretResource) Update(ctx context.Context, req resourc
 			case 404:
 				msg = fmt.Sprintf(
 					"Repository with owner %s and name %s not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					err,
 				)
 			default:
@@ -396,6 +355,9 @@ func (r *repositoryActionSecretResource) Update(ctx context.Context, req resourc
 		return
 	}
 
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -405,58 +367,36 @@ func (r *repositoryActionSecretResource) Update(ctx context.Context, req resourc
 func (r *repositoryActionSecretResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	defer un(trace(ctx, "Delete repository action secret resource"))
 
-	var (
-		repo repositoryResourceModel
-		data repositoryActionSecretResourceModel
-	)
+	var data repositoryActionSecretResourceModel
 
 	// Read Terraform prior state data into the model
-	diags := req.State.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
-				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
-
+	// Resolve the repository the resource belongs to
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	if !found {
+		// The repository is gone, and the repository action secret with it
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Delete repository action secret", map[string]any{
-		"user": repo.Owner.ValueString(),
-		"repo": repo.Name.ValueString(),
+		"user": owner,
+		"repo": repo,
 		"name": data.Name.ValueString(),
 	})
 
 	// Use Forgejo client to delete repository action secret
-	res, err = r.client.DeleteRepoActionSecret(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+	res, err := r.client.DeleteRepoActionSecret(
+		owner,
+		repo,
 		data.Name.ValueString(),
 	)
 	if err != nil {
@@ -472,8 +412,8 @@ func (r *repositoryActionSecretResource) Delete(ctx context.Context, req resourc
 			case 404:
 				msg = fmt.Sprintf(
 					"Repository action secret with user \"%s\" repo \"%s\" and name %s not found: %s",
-					repo.Owner.ValueString(),
-					repo.Name.ValueString(),
+					owner,
+					repo,
 					data.Name.String(),
 					err,
 				)

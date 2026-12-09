@@ -46,9 +46,9 @@ resource "forgejo_user" "test" {
 
 # Collaborator
 resource "forgejo_collaborator" "admin" {
-  repository_id = forgejo_repository.org.id
-  user          = forgejo_user.test.login
-  permission    = "admin"
+  repository = forgejo_repository.org.full_name
+  user       = forgejo_user.test.login
+  permission = "admin"
 }
 ```
 
@@ -58,8 +58,12 @@ resource "forgejo_collaborator" "admin" {
 ### Required
 
 - `permission` (String) Repository permissions of the collaborator. Allowed values: `read`, `write`, `admin`.
-- `repository_id` (Number) Numeric identifier of the repository.
+- `repository` (String) Repository the resource belongs to, in the format `owner/repo`. Renaming or transferring the repository does not replace the resource; pointing it at a different repository does.
 - `user` (String) Username of the collaborator.
+
+### Read-Only
+
+- `repository_id` (Number) Numeric identifier of the repository. Used to tell a renamed repository from a different one.
 
 ## Import
 

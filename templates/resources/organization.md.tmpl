@@ -25,6 +25,12 @@ description: |-
 
 {{ .SchemaMarkdown | trimspace }}
 
+## Renaming
+
+Changing `name` renames the organization in place; it is not destroyed and recreated. This requires Forgejo 11 or newer and an account that owns the organization.
+
+Repositories and other resources that reference the organization by name (`owner = forgejo_organization.example.name`, `organization = forgejo_organization.example.name`) follow the rename in the same apply without being replaced.
+
 ## Import
 
 Organization can be imported using the organization name.

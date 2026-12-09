@@ -11,7 +11,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
@@ -22,9 +21,11 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource                = &teamResource{}
-	_ resource.ResourceWithConfigure   = &teamResource{}
-	_ resource.ResourceWithImportState = &teamResource{}
+	_ resource.Resource                 = &teamResource{}
+	_ resource.ResourceWithConfigure    = &teamResource{}
+	_ resource.ResourceWithImportState  = &teamResource{}
+	_ resource.ResourceWithModifyPlan   = &teamResource{}
+	_ resource.ResourceWithUpgradeState = &teamResource{}
 )
 
 // teamResource is the resource implementation.
@@ -37,6 +38,7 @@ type teamResource struct {
 type teamResourceModel struct {
 	ID                      types.Int64  `tfsdk:"id"`
 	Organization            types.String `tfsdk:"organization"`
+	OrganizationID          types.Int64  `tfsdk:"organization_id"`
 	Name                    types.String `tfsdk:"name"`
 	Description             types.String `tfsdk:"description"`
 	IsAdmin                 types.Bool   `tfsdk:"is_admin"`
@@ -63,6 +65,7 @@ func (m *teamResourceModel) from(ctx context.Context, t *forgejo.Team) {
 	m.ID = types.Int64Value(t.ID)
 	if t.Organization != nil {
 		m.Organization = types.StringValue(t.Organization.UserName)
+		m.OrganizationID = types.Int64Value(t.Organization.ID)
 	} else {
 		m.Organization = types.StringNull()
 	}
@@ -393,6 +396,7 @@ func (r *teamResource) Metadata(_ context.Context, req resource.MetadataRequest,
 func (r *teamResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo team resource.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.Int64Attribute{
@@ -403,10 +407,14 @@ func (r *teamResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				},
 			},
 			"organization": schema.StringAttribute{
-				Description: "Name of the organization the team belongs to.",
+				Description: organizationRefDescription,
 				Required:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+			},
+			"organization_id": schema.Int64Attribute{
+				Description: organizationIDDescription,
+				Computed:    true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"name": schema.StringAttribute{
@@ -539,6 +547,19 @@ func (r *teamResource) Configure(_ context.Context, req resource.ConfigureReques
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed organization (update in place) from a different
+// organization (replace) when `organization` changes.
+func (r *teamResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanOrganizationRef(ctx, r.client, req, resp)
+}
+
+// UpgradeState adds `organization_id` to state written before schema version 1.
+func (r *teamResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillOrganizationID(r.client)),
+	}
+}
+
 // ImportState implements resource.ResourceWithImportState.
 // ImportState is called when importing an existing resource.
 // The import ID format is: organization:team_name
@@ -629,6 +650,15 @@ func (r *teamResource) ImportState(ctx context.Context, req resource.ImportState
 	// Set organization if available
 	if team.Organization != nil {
 		data.Organization = types.StringValue(team.Organization.UserName)
+		data.OrganizationID = types.Int64Value(team.Organization.ID)
+	} else {
+		organization, diags := plannedOrganization(ctx, r.client, types.StringValue(org), types.Int64Null())
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		data.OrganizationID = types.Int64Value(organization.ID)
 	}
 
 	// Derive is_admin and permissions from API response
@@ -669,6 +699,12 @@ func (r *teamResource) Create(ctx context.Context, req resource.CreateRequest, r
 	// Validate permission settings
 	if validErr := data.validateIsAdmin(); validErr != "" {
 		resp.Diagnostics.AddError("Invalid permission configuration", validErr)
+		return
+	}
+
+	org, diags := plannedOrganization(ctx, r.client, data.Organization, data.OrganizationID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -732,6 +768,7 @@ func (r *teamResource) Create(ctx context.Context, req resource.CreateRequest, r
 
 	// Map response body to model
 	data.from(ctx, team)
+	data.OrganizationID = types.Int64Value(org.ID)
 
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
@@ -785,6 +822,22 @@ func (r *teamResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 	// Map response body to model
 	data.from(ctx, team)
 
+	// The team carries its organization. Look it up by name only if it does
+	// not, and the ID is not in state yet (upgraded state).
+	if data.OrganizationID.IsNull() {
+		org, res, err := r.client.GetOrg(data.Organization.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError(
+				"Unable to read team",
+				lookupErrorMessage("Organization", data.Organization.ValueString(), res, err),
+			)
+
+			return
+		}
+
+		data.OrganizationID = types.Int64Value(org.ID)
+	}
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -806,6 +859,13 @@ func (r *teamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 
 	// Read prior state to preserve permission if it's not in the plan
 	diags = req.State.Get(ctx, &priorData)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// A changed organization name has to be the name of the same organization
+	org, diags := plannedOrganization(ctx, r.client, data.Organization, data.OrganizationID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -901,6 +961,7 @@ func (r *teamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 
 	// Map response body to model
 	data.from(ctx, team)
+	data.OrganizationID = types.Int64Value(org.ID)
 
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)

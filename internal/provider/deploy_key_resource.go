@@ -19,8 +19,10 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource              = &deployKeyResource{}
-	_ resource.ResourceWithConfigure = &deployKeyResource{}
+	_ resource.Resource                 = &deployKeyResource{}
+	_ resource.ResourceWithConfigure    = &deployKeyResource{}
+	_ resource.ResourceWithModifyPlan   = &deployKeyResource{}
+	_ resource.ResourceWithUpgradeState = &deployKeyResource{}
 )
 
 // deployKeyResource is the resource implementation.
@@ -31,6 +33,7 @@ type deployKeyResource struct {
 // deployKeyResourceModel maps the resource schema data.
 // https://pkg.go.dev/codeberg.org/mvdkleijn/forgejo-sdk/forgejo/v4#DeployKey
 type deployKeyResourceModel struct {
+	Repository   types.String `tfsdk:"repository"`
 	RepositoryID types.Int64  `tfsdk:"repository_id"`
 	KeyID        types.Int64  `tfsdk:"key_id"`
 	Key          types.String `tfsdk:"key"`
@@ -60,13 +63,18 @@ func (r *deployKeyResource) Metadata(_ context.Context, req resource.MetadataReq
 func (r *deployKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo deploy key resource.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
-			"repository_id": schema.Int64Attribute{
-				Description: "Numeric identifier of the repository.",
+			"repository": schema.StringAttribute{
+				Description: repositoryRefDescription,
 				Required:    true,
+			},
+			"repository_id": schema.Int64Attribute{
+				Description: repositoryIDDescription,
+				Computed:    true,
 				PlanModifiers: []planmodifier.Int64{
-					int64planmodifier.RequiresReplace(),
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"key_id": schema.Int64Attribute{
@@ -139,55 +147,42 @@ func (r *deployKeyResource) Configure(_ context.Context, req resource.ConfigureR
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed repository (update in place) from a different
+// repository (replace) when `repository` changes.
+func (r *deployKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanRepositoryRef(ctx, r.client, req, resp)
+}
+
+// UpgradeState adds `repository` to state written before schema version 1.
+func (r *deployKeyResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillRepositoryName(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *deployKeyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create deploy key resource"))
 
-	var (
-		repo repositoryResourceModel
-		data deployKeyResourceModel
-	)
+	var data deployKeyResourceModel
 
 	// Read Terraform plan data into model
-	diags := req.Plan.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
-				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
-
+	// Resolve the repository named by the plan
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Create deploy key", map[string]any{
-		"user":      repo.Owner.ValueString(),
-		"repo":      repo.Name.ValueString(),
+		"user":      owner,
+		"repo":      repo,
 		"title":     data.Title.ValueString(),
 		"key":       data.Key.ValueString(),
 		"read_only": data.ReadOnly.ValueBool(),
@@ -210,8 +205,8 @@ func (r *deployKeyResource) Create(ctx context.Context, req resource.CreateReque
 
 	// Use Forgejo client to create new deploy key
 	key, res, err := r.client.CreateDeployKey(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+		owner,
+		repo,
 		opts,
 	)
 	if err != nil {
@@ -227,8 +222,8 @@ func (r *deployKeyResource) Create(ctx context.Context, req resource.CreateReque
 			case 404:
 				msg = fmt.Sprintf(
 					"Repository with owner %s and name %s not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					err,
 				)
 			case 422:
@@ -245,6 +240,9 @@ func (r *deployKeyResource) Create(ctx context.Context, req resource.CreateReque
 	// Map response body to model
 	data.from(key)
 
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -254,58 +252,43 @@ func (r *deployKeyResource) Create(ctx context.Context, req resource.CreateReque
 func (r *deployKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	defer un(trace(ctx, "Read deploy key resource"))
 
-	var (
-		repo repositoryResourceModel
-		data deployKeyResourceModel
-	)
+	var data deployKeyResourceModel
 
 	// Read Terraform prior state data into the model
-	diags := req.State.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
+	// Resolve the repository the resource belongs to
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !found {
+		resp.Diagnostics.AddError(
+			"Unable to get repository by id",
+			fmt.Sprintf(
+				"Repository with id %d not found.",
 				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
+			),
+		)
 
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Read deploy key", map[string]any{
-		"user":   repo.Owner.ValueString(),
-		"repo":   repo.Name.ValueString(),
+		"user":   owner,
+		"repo":   repo,
 		"key_id": data.KeyID.ValueInt64(),
 	})
 
 	// Use Forgejo client to get deploy key
 	key, res, err := r.client.GetDeployKey(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+		owner,
+		repo,
 		data.KeyID.ValueInt64(),
 	)
 	if err != nil {
@@ -321,8 +304,8 @@ func (r *deployKeyResource) Read(ctx context.Context, req resource.ReadRequest, 
 			case 404:
 				msg = fmt.Sprintf(
 					"Deploy key with user %s repo %s and id %d not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					data.KeyID.ValueInt64(),
 					err,
 				)
@@ -338,6 +321,9 @@ func (r *deployKeyResource) Read(ctx context.Context, req resource.ReadRequest, 
 	// Map response body to model
 	data.from(key)
 
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -348,67 +334,111 @@ func (r *deployKeyResource) Update(ctx context.Context, req resource.UpdateReque
 	defer un(trace(ctx, "Update deploy key resource"))
 
 	/*
-	 * Deploy keys can not be updated in-place. All writable attributes have
-	 * 'RequiresReplace' plan modifier set.
+	 * Deploy keys can not be updated in-place. All writable attributes other
+	 * than 'repository' have 'RequiresReplace' plan modifier set, so the only
+	 * update is a repository that was renamed or transferred. The key itself
+	 * is unchanged, but its URL follows the repository.
 	 */
+
+	var data deployKeyResourceModel
+
+	// Read Terraform plan data into model
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Resolve the repository named by the plan
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
+
+	tflog.Info(ctx, "Read deploy key", map[string]any{
+		"user":   owner,
+		"repo":   repo,
+		"key_id": data.KeyID.ValueInt64(),
+	})
+
+	// Use Forgejo client to get deploy key
+	key, res, err := r.client.GetDeployKey(
+		owner,
+		repo,
+		data.KeyID.ValueInt64(),
+	)
+	if err != nil {
+		var msg string
+		if res == nil {
+			msg = fmt.Sprintf("Unknown error with nil response: %s", err)
+		} else {
+			tflog.Error(ctx, "Error", map[string]any{
+				"status": res.Status,
+			})
+
+			switch res.StatusCode {
+			case 404:
+				msg = fmt.Sprintf(
+					"Deploy key with user %s repo %s and id %d not found: %s",
+					owner,
+					repo,
+					data.KeyID.ValueInt64(),
+					err,
+				)
+			default:
+				msg = fmt.Sprintf("Unknown error: %s", err)
+			}
+		}
+		resp.Diagnostics.AddError("Unable to update deploy key", msg)
+
+		return
+	}
+
+	// Map response body to model
+	data.from(key)
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
+
+	// Save data into Terraform state
+	diags = resp.State.Set(ctx, &data)
+	resp.Diagnostics.Append(diags...)
 }
 
 // Delete deletes the resource and removes the Terraform state on success.
 func (r *deployKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	defer un(trace(ctx, "Delete deploy key resource"))
 
-	var (
-		repo repositoryResourceModel
-		data deployKeyResourceModel
-	)
+	var data deployKeyResourceModel
 
 	// Read Terraform prior state data into the model
-	diags := req.State.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
-				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
-
+	// Resolve the repository the resource belongs to
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	if !found {
+		// The repository is gone, and the deploy key with it
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Delete deploy key", map[string]any{
-		"owner":  repo.Owner.ValueString(),
-		"repo":   repo.Name.ValueString(),
+		"owner":  owner,
+		"repo":   repo,
 		"key_id": data.KeyID.ValueInt64(),
 	})
 
 	// Use Forgejo client to delete existing deploy key
-	res, err = r.client.DeleteDeployKey(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+	res, err := r.client.DeleteDeployKey(
+		owner,
+		repo,
 		data.KeyID.ValueInt64(),
 	)
 	if err != nil {
@@ -424,16 +454,16 @@ func (r *deployKeyResource) Delete(ctx context.Context, req resource.DeleteReque
 			case 403:
 				msg = fmt.Sprintf(
 					"Deploy key with owner %s repo %s and id %d forbidden: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					data.KeyID.ValueInt64(),
 					err,
 				)
 			case 404:
 				msg = fmt.Sprintf(
 					"Deploy key with owner %s repo %s and id %d not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					data.KeyID.ValueInt64(),
 					err,
 				)

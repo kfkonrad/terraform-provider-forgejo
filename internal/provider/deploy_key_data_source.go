@@ -8,6 +8,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
@@ -28,14 +29,14 @@ type deployKeyDataSource struct {
 // deployKeyDataSourceModel maps the data source schema data.
 // https://pkg.go.dev/codeberg.org/mvdkleijn/forgejo-sdk/forgejo/v4#CreateKeyOption
 type deployKeyDataSourceModel struct {
-	RepositoryID types.Int64  `tfsdk:"repository_id"`
-	KeyID        types.Int64  `tfsdk:"key_id"`
-	Key          types.String `tfsdk:"key"`
-	URL          types.String `tfsdk:"url"`
-	Title        types.String `tfsdk:"title"`
-	Fingerprint  types.String `tfsdk:"fingerprint"`
-	Created      types.String `tfsdk:"created_at"`
-	ReadOnly     types.Bool   `tfsdk:"read_only"`
+	Repository  types.String `tfsdk:"repository"`
+	KeyID       types.Int64  `tfsdk:"key_id"`
+	Key         types.String `tfsdk:"key"`
+	URL         types.String `tfsdk:"url"`
+	Title       types.String `tfsdk:"title"`
+	Fingerprint types.String `tfsdk:"fingerprint"`
+	Created     types.String `tfsdk:"created_at"`
+	ReadOnly    types.Bool   `tfsdk:"read_only"`
 }
 
 // Metadata returns the data source type name.
@@ -49,8 +50,8 @@ func (d *deployKeyDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 		Description: "Forgejo deploy key data source.",
 
 		Attributes: map[string]schema.Attribute{
-			"repository_id": schema.Int64Attribute{
-				Description: "Numeric identifier of the repository.",
+			"repository": schema.StringAttribute{
+				Description: "Repository the deploy key belongs to, in the format `owner/repo`.",
 				Required:    true,
 			},
 			"key_id": schema.Int64Attribute{
@@ -112,10 +113,7 @@ func (d *deployKeyDataSource) Configure(_ context.Context, req datasource.Config
 func (d *deployKeyDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	defer un(trace(ctx, "Read deploy key data source"))
 
-	var (
-		repo repositoryResourceModel
-		data deployKeyDataSourceModel
-	)
+	var data deployKeyDataSourceModel
 
 	// Read Terraform configuration data into model
 	diags := req.Config.Get(ctx, &data)
@@ -124,45 +122,22 @@ func (d *deployKeyDataSource) Read(ctx context.Context, req datasource.ReadReque
 		return
 	}
 
-	tflog.Info(ctx, "Get repository by id", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := d.client.GetRepoByID(data.RepositoryID.ValueInt64())
+	owner, repo, err := splitRepositoryName(data.Repository.ValueString())
 	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
-		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository with id %d not found: %s",
-				data.RepositoryID.ValueInt64(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
-		}
-		resp.Diagnostics.AddError("Unable to get repository by id", msg)
+		resp.Diagnostics.AddAttributeError(path.Root("repository"), "Invalid repository", err.Error())
 
 		return
 	}
 
-	// Map response body to model
-	repo.from(rep)
-
 	tflog.Info(ctx, "List deploy keys", map[string]any{
-		"user": repo.Owner.ValueString(),
-		"repo": repo.Name.ValueString(),
+		"user": owner,
+		"repo": repo,
 	})
 
 	// Use Forgejo client to list deploy keys
 	keys, res, err := d.client.ListDeployKeys(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+		owner,
+		repo,
 		forgejo.ListDeployKeysOptions{},
 	)
 	if err != nil {
@@ -178,8 +153,8 @@ func (d *deployKeyDataSource) Read(ctx context.Context, req datasource.ReadReque
 			case 404:
 				msg = fmt.Sprintf(
 					"Deploy keys with user %s and repo %s not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					err,
 				)
 			default:
@@ -200,8 +175,8 @@ func (d *deployKeyDataSource) Read(ctx context.Context, req datasource.ReadReque
 			"Unable to find deploy key by title",
 			fmt.Sprintf(
 				"Deploy key with user %s repo %s and title %s not found.",
-				repo.Owner.String(),
-				repo.Name.String(),
+				owner,
+				repo,
 				data.Title.String(),
 			),
 		)
@@ -210,34 +185,38 @@ func (d *deployKeyDataSource) Read(ctx context.Context, req datasource.ReadReque
 	}
 
 	tflog.Info(ctx, "Get deploy key by id", map[string]any{
-		"user":   repo.Owner.ValueString(),
-		"repo":   repo.Name.ValueString(),
+		"user":   owner,
+		"repo":   repo,
 		"key_id": keys[idx].ID,
 	})
 
 	// Use Forgejo client to get deploy key
 	key, res, err := d.client.GetDeployKey(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+		owner,
+		repo,
 		keys[idx].ID,
 	)
 	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
 		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Deploy key with user %s repo %s and id %d not found: %s",
-				repo.Owner.String(),
-				repo.Name.String(),
-				keys[idx].ID,
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
+		if res == nil {
+			msg = fmt.Sprintf("Unknown error with nil response: %s", err)
+		} else {
+			tflog.Error(ctx, "Error", map[string]any{
+				"status": res.Status,
+			})
+
+			switch res.StatusCode {
+			case 404:
+				msg = fmt.Sprintf(
+					"Deploy key with user %s repo %s and id %d not found: %s",
+					owner,
+					repo,
+					keys[idx].ID,
+					err,
+				)
+			default:
+				msg = fmt.Sprintf("Unknown error: %s", err)
+			}
 		}
 		resp.Diagnostics.AddError("Unable to get deploy key by id", msg)
 

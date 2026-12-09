@@ -1,8 +1,10 @@
 package provider_test
 
 import (
+	"fmt"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-testing/compare"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -87,14 +89,14 @@ resource "forgejo_repository" "test" {
 					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("website"), knownvalue.StringExact("")),
 				},
 			},
-			// Recreate and Read testing (org repo)
+			// Transfer and Read testing (org repo)
 			{
 				Config: providerConfig + `
-resource "forgejo_organization" "owner" {
+resource "forgejo_organization" "owner_org" {
 	name = "test_org"
 }
 resource "forgejo_repository" "test" {
-	owner = forgejo_organization.owner.name
+	owner = forgejo_organization.owner_org.name
 	name  = "tftest"
 }
 `,
@@ -163,9 +165,15 @@ resource "forgejo_repository" "test" {
 					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("website"), knownvalue.StringExact("")),
 				},
 			},
-			// Recreate and Read testing (user repo)
+			// Transfer and Read testing (user repo). The organization stays for
+			// this step: Terraform destroys a removed resource before it updates
+			// the resources that used to depend on it, and Forgejo refuses to
+			// delete an organization that still owns the repository.
 			{
 				Config: providerConfig + `
+resource "forgejo_organization" "owner_org" {
+	name = "test_org"
+}
 resource "forgejo_user" "owner" {
 	login    = "test_user"
 	email    = "test_user@localhost.localdomain"
@@ -1350,7 +1358,9 @@ resource "forgejo_repository" "test" {
 					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("website"), knownvalue.StringExact("")),
 				},
 			},
-			// Archive on destroy testing (organisation repo; creation)
+			// Archive on destroy testing (organisation repo; creation). Changing
+			// the owner alone would transfer the empty repository of the previous
+			// step; configuring auto_init replaces it with an initialized one.
 			{
 				Config: providerConfig + `
 resource "forgejo_organization" "owner" {
@@ -1359,6 +1369,7 @@ resource "forgejo_organization" "owner" {
 resource "forgejo_repository" "test" {
 	owner              = forgejo_organization.owner.name
 	name               = "tftest"
+	auto_init          = true
 	archive_on_destroy = true
 }`,
 				ConfigStateChecks: []statecheck.StateCheck{
@@ -1679,7 +1690,8 @@ resource "forgejo_repository" "test" {
 					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("full_name"), knownvalue.StringExact("tfadmin/tftest")),
 				},
 			},
-			// Update testing (rename): full_name changes, so it is unknown in the plan
+			// Update testing (rename): full_name changes, and the new value is
+			// already known in the plan
 			{
 				Config: providerConfig + `
 resource "forgejo_repository" "test" {
@@ -1689,11 +1701,89 @@ resource "forgejo_repository" "test" {
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{
 						plancheck.ExpectResourceAction("forgejo_repository.test", plancheck.ResourceActionUpdate),
-						plancheck.ExpectUnknownValue("forgejo_repository.test", tfjsonpath.New("full_name")),
+						plancheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("full_name"), knownvalue.StringExact("tfadmin/tftest-renamed")),
 					},
 				},
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("full_name"), knownvalue.StringExact("tfadmin/tftest-renamed")),
+				},
+			},
+		},
+	})
+}
+
+// TestAccRepositoryResource_ownerChange covers the two reasons for a changed
+// owner: the owning organization was renamed, or the repository moves to a
+// different owner. Neither may replace the repository.
+func TestAccRepositoryResource_ownerChange(t *testing.T) {
+	sameRepoID := statecheck.CompareValue(compare.ValuesSame())
+	sameOrgID := statecheck.CompareValue(compare.ValuesSame())
+
+	config := func(orgName, repoName, owner string) string {
+		return providerConfig + fmt.Sprintf(`
+resource "forgejo_organization" "test" {
+	name = %q
+}
+resource "forgejo_organization" "other" {
+	name = "tftest-owner-other"
+}
+resource "forgejo_repository" "test" {
+	owner = %s
+	name  = %q
+}`, orgName, owner, repoName)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			// Create and Read testing
+			{
+				Config: config("tftest-owner", "tftest-owned", "forgejo_organization.test.name"),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("full_name"), knownvalue.StringExact("tftest-owner/tftest-owned")),
+					sameRepoID.AddStateValue("forgejo_repository.test", tfjsonpath.New("id")),
+					sameOrgID.AddStateValue("forgejo_organization.test", tfjsonpath.New("id")),
+				},
+			},
+			// Rename the organization and the repository in one apply
+			{
+				Config: config("tftest-owner-renamed", "tftest-owned-renamed", "forgejo_organization.test.name"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_organization.test", plancheck.ResourceActionUpdate),
+						plancheck.ExpectResourceAction("forgejo_repository.test", plancheck.ResourceActionUpdate),
+						plancheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("full_name"), knownvalue.StringExact("tftest-owner-renamed/tftest-owned-renamed")),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("owner"), knownvalue.StringExact("tftest-owner-renamed")),
+					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("full_name"), knownvalue.StringExact("tftest-owner-renamed/tftest-owned-renamed")),
+					sameRepoID.AddStateValue("forgejo_repository.test", tfjsonpath.New("id")),
+					sameOrgID.AddStateValue("forgejo_organization.test", tfjsonpath.New("id")),
+				},
+			},
+			// Transfer the repository to a different organization
+			{
+				Config: config("tftest-owner-renamed", "tftest-owned-renamed", "forgejo_organization.other.name"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_repository.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("owner"), knownvalue.StringExact("tftest-owner-other")),
+					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("full_name"), knownvalue.StringExact("tftest-owner-other/tftest-owned-renamed")),
+					sameRepoID.AddStateValue("forgejo_repository.test", tfjsonpath.New("id")),
+				},
+			},
+			// Transfer it back: the old owner name now redirects to the new
+			// one, which must not be mistaken for an owner rename
+			{
+				Config: config("tftest-owner-renamed", "tftest-owned-renamed", "forgejo_organization.test.name"),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository.test", tfjsonpath.New("full_name"), knownvalue.StringExact("tftest-owner-renamed/tftest-owned-renamed")),
+					sameRepoID.AddStateValue("forgejo_repository.test", tfjsonpath.New("id")),
 				},
 			},
 		},

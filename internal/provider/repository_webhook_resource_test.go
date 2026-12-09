@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-testing/compare"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -349,6 +351,108 @@ resource "forgejo_repository_webhook" "test" {
 					statecheck.ExpectKnownValue("forgejo_repository_webhook.test", tfjsonpath.New("type"), knownvalue.StringExact("slack")),
 				},
 				// type has RequiresReplace(), so changing it destroys and recreates the resource
+			},
+		},
+	})
+}
+
+// TestAccRepositoryWebhookResource_parentRename verifies that the webhook follows
+// its repository through a rename of the repository and of its owner, and is
+// replaced only when it is pointed at a different repository.
+func TestAccRepositoryWebhookResource_parentRename(t *testing.T) {
+	sameID := statecheck.CompareValue(compare.ValuesSame())
+	sameRepositoryID := statecheck.CompareValue(compare.ValuesSame())
+	differentID := statecheck.CompareValue(compare.ValuesDiffer())
+
+	config := func(orgName, repoName, childRepo string) string {
+		return providerConfig + fmt.Sprintf(`
+resource "forgejo_organization" "test" {
+	name = %q
+}
+resource "forgejo_repository" "test" {
+	owner = forgejo_organization.test.name
+	name  = %q
+}
+resource "forgejo_repository" "other" {
+	owner = forgejo_organization.test.name
+	name  = "tftest-hook-other"
+}
+resource "forgejo_repository_webhook" "test" {
+	repository = forgejo_repository.%s.full_name
+	type       = "gitea"
+	url        = "http://example.com/webhook"
+	events {
+		push = true
+	}
+}`, orgName, repoName, childRepo)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			// Create and Read testing
+			{
+				Config: config("tftest-hook-org", "tftest-hook-repo", "test"),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_webhook.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-hook-org/tftest-hook-repo")),
+					statecheck.ExpectKnownValue("forgejo_repository_webhook.test", tfjsonpath.New("owner"), knownvalue.StringExact("tftest-hook-org")),
+					statecheck.CompareValuePairs(
+						"forgejo_repository_webhook.test", tfjsonpath.New("repository_id"),
+						"forgejo_repository.test", tfjsonpath.New("id"),
+						compare.ValuesSame(),
+					),
+					sameID.AddStateValue("forgejo_repository_webhook.test", tfjsonpath.New("id")),
+					sameRepositoryID.AddStateValue("forgejo_repository_webhook.test", tfjsonpath.New("repository_id")),
+					differentID.AddStateValue("forgejo_repository_webhook.test", tfjsonpath.New("id")),
+				},
+			},
+			// Rename the repository
+			{
+				Config: config("tftest-hook-org", "tftest-hook-renamed", "test"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_repository_webhook.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_webhook.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-hook-org/tftest-hook-renamed")),
+					sameID.AddStateValue("forgejo_repository_webhook.test", tfjsonpath.New("id")),
+					sameRepositoryID.AddStateValue("forgejo_repository_webhook.test", tfjsonpath.New("repository_id")),
+				},
+			},
+			// Rename the organization and the repository in one apply
+			{
+				Config: config("tftest-hook-org-renamed", "tftest-hook-repo", "test"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_repository_webhook.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_webhook.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-hook-org-renamed/tftest-hook-repo")),
+					statecheck.ExpectKnownValue("forgejo_repository_webhook.test", tfjsonpath.New("owner"), knownvalue.StringExact("tftest-hook-org-renamed")),
+					sameID.AddStateValue("forgejo_repository_webhook.test", tfjsonpath.New("id")),
+					sameRepositoryID.AddStateValue("forgejo_repository_webhook.test", tfjsonpath.New("repository_id")),
+				},
+			},
+			// Point the webhook at a different repository
+			{
+				Config: config("tftest-hook-org-renamed", "tftest-hook-repo", "other"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("forgejo_repository_webhook.test", plancheck.ResourceActionReplace),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("forgejo_repository_webhook.test", tfjsonpath.New("repository"), knownvalue.StringExact("tftest-hook-org-renamed/tftest-hook-other")),
+					statecheck.CompareValuePairs(
+						"forgejo_repository_webhook.test", tfjsonpath.New("repository_id"),
+						"forgejo_repository.other", tfjsonpath.New("id"),
+						compare.ValuesSame(),
+					),
+					differentID.AddStateValue("forgejo_repository_webhook.test", tfjsonpath.New("id")),
+				},
 			},
 		},
 	})

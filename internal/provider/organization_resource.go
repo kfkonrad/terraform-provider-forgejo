@@ -86,11 +86,8 @@ func (r *organizationResource) Schema(_ context.Context, _ resource.SchemaReques
 				},
 			},
 			"name": schema.StringAttribute{
-				Description: "Name of the organization.",
+				Description: "Name of the organization. Changing this renames the organization in place (requires Forgejo 11.0 or later).",
 				Required:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-				},
 			},
 			"full_name": schema.StringAttribute{
 				Description: "Full name of the organization.",
@@ -361,13 +358,68 @@ func (r *organizationResource) Read(ctx context.Context, req resource.ReadReques
 func (r *organizationResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer un(trace(ctx, "Update organization resource"))
 
-	var data organizationResourceModel
+	var (
+		data  organizationResourceModel
+		state organizationResourceModel
+	)
 
 	// Read Terraform plan data into model
 	diags := req.Plan.Get(ctx, &data)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	// Read Terraform prior state data into the model
+	diags = req.State.Get(ctx, &state)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Rename the organization first; all later calls address it by its new name
+	if !data.Name.Equal(state.Name) {
+		tflog.Info(ctx, "Rename organization", map[string]any{
+			"old_name": state.Name.ValueString(),
+			"new_name": data.Name.ValueString(),
+		})
+
+		res, err := r.client.RenameOrg(
+			state.Name.ValueString(),
+			forgejo.RenameOrgOption{NewName: data.Name.ValueString()},
+		)
+		if err != nil {
+			var msg string
+			if res == nil {
+				msg = fmt.Sprintf("Unknown error with nil response: %s", err)
+			} else {
+				tflog.Error(ctx, "Error", map[string]any{
+					"status": res.Status,
+				})
+
+				switch res.StatusCode {
+				case 403:
+					msg = fmt.Sprintf(
+						"Organization with name %s forbidden: %s",
+						state.Name.String(),
+						err,
+					)
+				case 404:
+					msg = fmt.Sprintf(
+						"Organization with name %s not found (renaming organizations requires Forgejo 11.0 or later): %s",
+						state.Name.String(),
+						err,
+					)
+				case 422:
+					msg = fmt.Sprintf("Input validation error: %s", err)
+				default:
+					msg = fmt.Sprintf("Unknown error: %s", err)
+				}
+			}
+			resp.Diagnostics.AddError("Unable to rename organization", msg)
+
+			return
+		}
 	}
 
 	tflog.Info(ctx, "Update organization", map[string]any{

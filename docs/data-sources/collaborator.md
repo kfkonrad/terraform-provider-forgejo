@@ -35,8 +35,8 @@ data "forgejo_repository" "user" {
 
 # Existing collaborator
 data "forgejo_collaborator" "this" {
-  repository_id = data.forgejo_repository.user.id
-  user          = "test_collaborator"
+  repository = data.forgejo_repository.user.full_name
+  user       = "test_collaborator"
 }
 ```
 
@@ -45,8 +45,7 @@ data "forgejo_collaborator" "this" {
 
 ### Required
 
-- `owner` (String) Owner of the repository (user or organization name).
-- `repository` (String) Name of the repository.
+- `repository` (String) Repository the collaborator belongs to, in the format `owner/repo`.
 - `user` (String) Username of the collaborator.
 
 ### Read-Only

@@ -84,7 +84,7 @@ resource "forgejo_team" "developers" {
 
 - `is_admin` (Boolean) Whether the team has full administrative access to all repositories. When true, uniform admin access is granted. When false, use the permissions block for fine-grained control.
 - `name` (String) Name of the team.
-- `organization` (String) Name of the organization the team belongs to.
+- `organization` (String) Name of the organization the resource belongs to. Renaming the organization does not replace the resource; pointing it at a different organization does.
 
 ### Optional
 
@@ -96,6 +96,7 @@ resource "forgejo_team" "developers" {
 ### Read-Only
 
 - `id` (Number) Numeric identifier of the team.
+- `organization_id` (Number) Numeric identifier of the organization. Used to tell a renamed organization from a different one.
 
 <a id="nestedblock--permissions"></a>
 ### Nested Schema for `permissions`

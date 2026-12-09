@@ -55,7 +55,7 @@ resource "forgejo_organization" "custom" {
 
 ### Required
 
-- `name` (String) Name of the organization.
+- `name` (String) Name of the organization. Changing this renames the organization in place (requires Forgejo 11.0 or later).
 
 ### Optional
 
@@ -70,6 +70,12 @@ resource "forgejo_organization" "custom" {
 
 - `avatar_url` (String) Avatar URL of the organization.
 - `id` (Number) Numeric identifier of the organization.
+
+## Renaming
+
+Changing `name` renames the organization in place; it is not destroyed and recreated. This requires Forgejo 11 or newer and an account that owns the organization.
+
+Repositories and other resources that reference the organization by name (`owner = forgejo_organization.example.name`, `organization = forgejo_organization.example.name`) follow the rename in the same apply without being replaced.
 
 ## Import
 

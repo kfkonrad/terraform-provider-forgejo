@@ -6,6 +6,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
@@ -25,7 +26,6 @@ type collaboratorDataSource struct {
 
 // collaboratorDataSourceModel maps the data source schema data.
 type collaboratorDataSourceModel struct {
-	Owner      types.String `tfsdk:"owner"`
 	Repository types.String `tfsdk:"repository"`
 	User       types.String `tfsdk:"user"`
 	Permission types.String `tfsdk:"permission"`
@@ -42,12 +42,8 @@ func (d *collaboratorDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 		Description: "Forgejo collaborator data source.",
 
 		Attributes: map[string]schema.Attribute{
-			"owner": schema.StringAttribute{
-				Description: "Owner of the repository (user or organization name).",
-				Required:    true,
-			},
 			"repository": schema.StringAttribute{
-				Description: "Name of the repository.",
+				Description: "Repository the collaborator belongs to, in the format `owner/repo`.",
 				Required:    true,
 			},
 			"user": schema.StringAttribute{
@@ -98,8 +94,12 @@ func (d *collaboratorDataSource) Read(ctx context.Context, req datasource.ReadRe
 		return
 	}
 
-	owner := data.Owner.ValueString()
-	repoName := data.Repository.ValueString()
+	owner, repoName, err := splitRepositoryName(data.Repository.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("repository"), "Invalid repository", err.Error())
+
+		return
+	}
 
 	tflog.Info(ctx, "Read collaborator", map[string]any{
 		"owner":        owner,

@@ -203,7 +203,7 @@ resource "forgejo_user" "test" {
 }
 
 resource "forgejo_collaborator" "test" {
-	repository_id = forgejo_repository.test.id
+	repository = forgejo_repository.test.full_name
 	user          = forgejo_user.test.login
 	permission    = "read"
 }
@@ -275,7 +275,7 @@ resource "forgejo_user" "test" {
 }
 
 resource "forgejo_collaborator" "test" {
-	repository_id = forgejo_repository.test.id
+	repository = forgejo_repository.test.full_name
 	user          = forgejo_user.test.login
 	permission    = "read"
 }

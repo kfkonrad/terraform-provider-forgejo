@@ -104,7 +104,7 @@ resource "forgejo_repository" "mirror" {
 
 ### Required
 
-- `name` (String) Name of the repository.
+- `name` (String) Name of the repository. Changing this renames the repository in place.
 
 ### Optional
 
@@ -143,7 +143,7 @@ resource "forgejo_repository" "mirror" {
 - `milestones` (Boolean) Whether to migrate milestones. Defaults to `false`. **Note**: This setting is only effective if `clone_addr` is set.
 - `mirror` (Boolean) Is the repository a mirror? Defaults to `false`. **Note**: This setting is only effective if `clone_addr` is set.
 - `mirror_interval` (String) Mirror interval of the repository. **Note**: This setting is only effective if `mirror` is `true`.
-- `owner` (String) Owner of the repository (user or organization).
+- `owner` (String) Owner of the repository (user or organization). Changing this keeps the repository: if its owner was renamed the new name is adopted, otherwise the repository is transferred to the new owner.
 - `private` (Boolean) Is the repository private? Defaults to `false`.
 - `readme` (String) Readme of the repository to create.
 - `service` (String) Service to migrate from. Allowed values: `git`, `github`, `gitlab`, `forgejo`, `gitea`, `gogs`. **Note**: This setting is only effective if `clone_addr` is set.
@@ -214,6 +214,15 @@ Read-Only:
 - `admin` (Boolean) Allowed to administer?
 - `pull` (Boolean) Allowed to pull?
 - `push` (Boolean) Allowed to push?
+
+## Renaming and Transferring
+
+Changing `name` renames the repository in place. Changing `owner` never destroys the repository either:
+
+- If the owner itself was renamed (for example a `forgejo_organization` whose `name` changed), the repository simply follows.
+- Otherwise the repository is transferred to the new owner. The account used by the provider must be allowed to create repositories for the new owner; if Forgejo instead leaves the transfer pending for the new owner to accept, the apply fails with an explanatory error.
+
+Resources inside the repository (branch rules, labels, webhooks, deploy keys, ...) reference it with `repository = forgejo_repository.example.full_name` and are updated in place when the repository is renamed or transferred.
 
 ## Import
 

@@ -3,10 +3,10 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -17,8 +17,10 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource              = &repositoryRunnerResource{}
-	_ resource.ResourceWithConfigure = &repositoryRunnerResource{}
+	_ resource.Resource                 = &repositoryRunnerResource{}
+	_ resource.ResourceWithConfigure    = &repositoryRunnerResource{}
+	_ resource.ResourceWithModifyPlan   = &repositoryRunnerResource{}
+	_ resource.ResourceWithUpgradeState = &repositoryRunnerResource{}
 )
 
 // repositoryRunnerResource is the resource implementation.
@@ -28,23 +30,17 @@ type repositoryRunnerResource struct {
 
 // repositoryRunnerResourceModel maps the resource schema data.
 type repositoryRunnerResourceModel struct {
-	Repository types.String `tfsdk:"repository"`
-	Owner      types.String `tfsdk:"owner"`
-	Token      types.String `tfsdk:"token"`
+	Repository   types.String `tfsdk:"repository"`
+	RepositoryID types.Int64  `tfsdk:"repository_id"`
+	Owner        types.String `tfsdk:"owner"`
+	Token        types.String `tfsdk:"token"`
 }
 
-// parseRepositoryName extracts owner and repo from repository string.
-func (m *repositoryRunnerResourceModel) parseRepositoryName() (string, string, error) {
-	if m.Repository.IsNull() || m.Repository.IsUnknown() {
-		return "", "", nil
-	}
-
-	parts := strings.Split(m.Repository.ValueString(), "/")
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("repository must be in format 'owner/repo', got: %s", m.Repository.ValueString())
-	}
-
-	return parts[0], parts[1], nil
+// setRepository records the repository the registration token belongs to.
+func (m *repositoryRunnerResourceModel) setRepository(rep *forgejo.Repository) {
+	m.Repository = repositoryRefValue(m.Repository, rep)
+	m.RepositoryID = types.Int64Value(rep.ID)
+	m.Owner = types.StringValue(rep.Owner.UserName)
 }
 
 // Metadata returns the resource type name.
@@ -59,13 +55,18 @@ func (r *repositoryRunnerResource) Schema(_ context.Context, _ resource.SchemaRe
 			"Fetches a registration token at repository scope on create and stores it in state. " +
 			"The token is single-use: pass it to a runner daemon to register. " +
 			"Tokens are not re-fetched on read or revoked on delete — taint the resource to obtain a fresh token.",
+		Version: 1,
 
 		Attributes: map[string]schema.Attribute{
 			"repository": schema.StringAttribute{
-				Description: "Repository name in format 'owner/repo'.",
+				Description: repositoryRefDescription,
 				Required:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+			},
+			"repository_id": schema.Int64Attribute{
+				Description: repositoryIDDescription,
+				Computed:    true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"owner": schema.StringAttribute{
@@ -109,6 +110,20 @@ func (r *repositoryRunnerResource) Configure(_ context.Context, req resource.Con
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed repository (update in place) from a different
+// repository (replace) when `repository` changes. `owner` keeps its state
+// value otherwise, so it is planned as unknown when the name changes.
+func (r *repositoryRunnerResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanRepositoryRef(ctx, r.client, req, resp, "owner")
+}
+
+// UpgradeState adds `repository_id` to state written before schema version 1.
+func (r *repositoryRunnerResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillRepositoryID(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *repositoryRunnerResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create repository runner resource"))
@@ -121,11 +136,12 @@ func (r *repositoryRunnerResource) Create(ctx context.Context, req resource.Crea
 		return
 	}
 
-	owner, repo, err := data.parseRepositoryName()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid repository format", err.Error())
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Create repository runner", map[string]any{
 		"owner": owner,
@@ -162,7 +178,7 @@ func (r *repositoryRunnerResource) Create(ctx context.Context, req resource.Crea
 		return
 	}
 
-	data.Owner = types.StringValue(owner)
+	data.setRepository(rep)
 	data.Token = types.StringValue(token.Token)
 
 	diags = resp.State.Set(ctx, &data)
@@ -171,8 +187,9 @@ func (r *repositoryRunnerResource) Create(ctx context.Context, req resource.Crea
 
 // Read refreshes the Terraform state with the latest data.
 // The registration token endpoint always returns a fresh token, so we cannot
-// verify the stored token without rotating it; Read is a no-op that preserves
-// existing state.
+// verify the stored token without rotating it; Read keeps the token and only
+// refreshes the reference to the repository, which may have been renamed or
+// transferred.
 func (r *repositoryRunnerResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	defer un(trace(ctx, "Read repository runner resource"))
 
@@ -183,13 +200,30 @@ func (r *repositoryRunnerResource) Read(ctx context.Context, req resource.ReadRe
 		return
 	}
 
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if found {
+		data.setRepository(rep)
+	} else {
+		// Forgejo v15 returns 404 instead of 403 for resources the token
+		// can't see, so a missing repository is not proof that it is gone.
+		// The token cannot be verified either way: keep the state as it is.
+		tflog.Warn(ctx, "Repository of runner registration token not found (or not visible to the configured token), keeping state", map[string]any{
+			"repository": data.Repository.ValueString(),
+		})
+	}
+
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
 }
 
-// Update is a no-op: every configurable attribute is ForceNew and computed
-// attributes are populated by Create. This handler exists to satisfy the
-// resource.Resource interface.
+// Update refreshes the reference to the repository after it was renamed or
+// transferred. No token is fetched: the one in state stays valid, and a
+// `repository` that names a different repository replaces the resource
+// instead (see ModifyPlan).
 func (r *repositoryRunnerResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer un(trace(ctx, "Update repository runner resource"))
 
@@ -199,6 +233,14 @@ func (r *repositoryRunnerResource) Update(ctx context.Context, req resource.Upda
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	data.setRepository(rep)
 
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)

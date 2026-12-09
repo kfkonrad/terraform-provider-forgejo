@@ -186,6 +186,16 @@ resource "forgejo_repository" "example" {
 
 Refer to the `examples/` directory for more usage examples.
 
+## Renaming Organizations and Repositories
+
+Organizations and repositories can be renamed, and repositories moved to another owner, without being destroyed:
+
+- Changing `name` of a `forgejo_organization` or `forgejo_repository` renames it in place (organizations require Forgejo 11 or newer).
+- Changing `owner` of a `forgejo_repository` follows a renamed owner or transfers the repository to a different one.
+
+Resources inside a repository or organization reference it by name (`repository = forgejo_repository.example.full_name`, `organization = forgejo_organization.example.name`) and keep the numeric ID of their parent in the computed `repository_id` or `organization_id` attribute.
+When the name changes, the provider compares that ID: the same repository or organization under a new name is updated in place, a different one replaces the resource.
+
 ## Preventing Accidental Destruction
 
 Once repositories contain important data, you need to protect them against accidental destruction.

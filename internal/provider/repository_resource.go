@@ -452,10 +452,11 @@ func (r *repositoryResource) Metadata(_ context.Context, req resource.MetadataRe
 	resp.TypeName = req.ProviderTypeName + "_repository"
 }
 
-// ModifyPlan keeps `full_name` known during in-place updates. It only changes
-// when the repository is renamed or moved to another owner; leaving it unknown
-// on every update would force replacement of resources that reference it
-// (branch rules, tag rules, webhooks, ...).
+// ModifyPlan keeps `full_name` known during in-place updates. Leaving it
+// unknown would force replacement of every resource that references it
+// (branch rules, tag rules, webhooks, ...). When the repository is renamed or
+// moved to another owner the new value is derived from the planned owner and
+// name, so that referencing resources can tell a rename from a replacement.
 func (r *repositoryResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		// Create or destroy
@@ -472,12 +473,111 @@ func (r *repositoryResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if !plan.FullName.IsUnknown() || state.FullName.IsNull() {
 		return
 	}
-	if plan.Name.IsUnknown() || plan.Owner.IsUnknown() ||
-		!plan.Name.Equal(state.Name) || !plan.Owner.Equal(state.Owner) {
+	if plan.Name.IsUnknown() || plan.Owner.IsUnknown() {
 		return
 	}
 
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("full_name"), state.FullName)...)
+	fullName := state.FullName
+	if !plan.Name.Equal(state.Name) || !plan.Owner.Equal(state.Owner) {
+		fullName = types.StringValue(plan.Owner.ValueString() + "/" + plan.Name.ValueString())
+	}
+
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("full_name"), fullName)...)
+}
+
+// moveToOwner makes sure the repository with the given numeric ID lives under
+// newOwner before it is edited. An owner change in the plan has two possible
+// causes that cannot be told apart at plan time: the owner itself was renamed
+// (nothing left to do, the repository followed along) or the repository has to
+// be transferred to a different owner.
+func (r *repositoryResource) moveToOwner(ctx context.Context, id int64, oldOwner, newOwner, name string) diag.Diagnostics {
+	var diags diag.Diagnostics
+
+	// Forgejo redirects old owner names, so the owner of the returned
+	// repository has to be compared as well as its ID.
+	rep, res, err := r.client.GetRepo(newOwner, name)
+	switch {
+	case err == nil:
+		if rep.ID == id && rep.Owner != nil && strings.EqualFold(rep.Owner.UserName, newOwner) {
+			tflog.Info(ctx, "Repository owner was renamed", map[string]any{
+				"old_owner": oldOwner,
+				"new_owner": newOwner,
+				"name":      name,
+			})
+
+			return diags
+		}
+	case res == nil:
+		diags.AddError("Unable to look up repository", fmt.Sprintf("Unknown error with nil response: %s", err))
+
+		return diags
+	case res.StatusCode != 404:
+		diags.AddError("Unable to look up repository", fmt.Sprintf("Unknown error: %s", err))
+
+		return diags
+	}
+
+	tflog.Info(ctx, "Transfer repository", map[string]any{
+		"old_owner": oldOwner,
+		"new_owner": newOwner,
+		"name":      name,
+	})
+
+	// A transfer recalculates team and collaborator access
+	accessMu.Lock()
+	rep, res, err = r.client.TransferRepo(oldOwner, name, forgejo.TransferRepoOption{NewOwner: newOwner})
+	accessMu.Unlock()
+	if err != nil {
+		var msg string
+		if res == nil {
+			msg = fmt.Sprintf("Unknown error with nil response: %s", err)
+		} else {
+			tflog.Error(ctx, "Error", map[string]any{
+				"status": res.Status,
+			})
+
+			switch res.StatusCode {
+			case 403:
+				msg = fmt.Sprintf(
+					"Repository with owner '%s' and name '%s' forbidden: %s",
+					oldOwner,
+					name,
+					err,
+				)
+			case 404:
+				msg = fmt.Sprintf(
+					"Repository with owner '%s' and name '%s' or new owner '%s' not found: %s",
+					oldOwner,
+					name,
+					newOwner,
+					err,
+				)
+			case 422:
+				msg = fmt.Sprintf("Input validation error: %s", err)
+			default:
+				msg = fmt.Sprintf("Unknown error: %s", err)
+			}
+		}
+		diags.AddError("Unable to transfer repository", msg)
+
+		return diags
+	}
+
+	if rep.Owner == nil || !strings.EqualFold(rep.Owner.UserName, newOwner) {
+		diags.AddError(
+			"Repository transfer is pending",
+			fmt.Sprintf(
+				"The transfer of repository '%s/%s' to '%s' was started but has to be accepted by the new owner. "+
+					"Accept the transfer and apply again, or authenticate as a user who may create repositories for '%s'.",
+				oldOwner,
+				name,
+				newOwner,
+				newOwner,
+			),
+		)
+	}
+
+	return diags
 }
 
 // Schema defines the schema for the resource.
@@ -494,16 +594,16 @@ func (r *repositoryResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				},
 			},
 			"owner": schema.StringAttribute{
-				Description: "Owner of the repository (user or organization).",
-				Optional:    true,
-				Computed:    true,
+				Description: "Owner of the repository (user or organization). Changing this keeps the repository: " +
+					"if its owner was renamed the new name is adopted, otherwise the repository is transferred to the new owner.",
+				Optional: true,
+				Computed: true,
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplaceIfConfigured(),
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
 			"name": schema.StringAttribute{
-				Description: "Name of the repository.",
+				Description: "Name of the repository. Changing this renames the repository in place.",
 				Required:    true,
 			},
 			"full_name": schema.StringAttribute{
@@ -1581,6 +1681,20 @@ func (r *repositoryResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	// 	return
 	// }
+
+	// Follow an owner rename or transfer the repository to its new owner
+	if !strings.EqualFold(owner, state.Owner.ValueString()) {
+		resp.Diagnostics.Append(r.moveToOwner(
+			ctx,
+			state.ID.ValueInt64(),
+			state.Owner.ValueString(),
+			owner,
+			state.Name.ValueString(),
+		)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
 
 	// Use Forgejo client to update existing repository
 	rep, res, err := r.client.EditRepo(

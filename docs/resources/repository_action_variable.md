@@ -32,9 +32,9 @@ resource "forgejo_repository" "personal" {
 
 # Repository action variable
 resource "forgejo_repository_action_variable" "this" {
-  repository_id = forgejo_repository.personal.id
-  name          = "my_variable"
-  value         = "my_variable_value"
+  repository = forgejo_repository.personal.full_name
+  name       = "my_variable"
+  value      = "my_variable_value"
 }
 ```
 
@@ -44,5 +44,9 @@ resource "forgejo_repository_action_variable" "this" {
 ### Required
 
 - `name` (String) Name of the variable. Must contain only uppercase letters, digits, and underscores, and start with a letter.
-- `repository_id` (Number) Numeric identifier of the repository.
+- `repository` (String) Repository the resource belongs to, in the format `owner/repo`. Renaming or transferring the repository does not replace the resource; pointing it at a different repository does.
 - `value` (String) Value of the variable.
+
+### Read-Only
+
+- `repository_id` (Number) Numeric identifier of the repository. Used to tell a renamed repository from a different one.

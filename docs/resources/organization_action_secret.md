@@ -44,8 +44,9 @@ resource "forgejo_organization_action_secret" "this" {
 
 - `data` (String, Sensitive) Data of the secret.
 - `name` (String) Name of the secret.
-- `organization` (String) Name of the organization.
+- `organization` (String) Name of the organization the resource belongs to. Renaming the organization does not replace the resource; pointing it at a different organization does.
 
 ### Read-Only
 
 - `created_at` (String) Time at which the secret was created.
+- `organization_id` (Number) Numeric identifier of the organization. Used to tell a renamed organization from a different one.

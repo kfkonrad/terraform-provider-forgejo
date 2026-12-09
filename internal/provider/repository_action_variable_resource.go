@@ -21,9 +21,11 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource                = &repositoryActionVariableResource{}
-	_ resource.ResourceWithConfigure   = &repositoryActionVariableResource{}
-	_ resource.ResourceWithImportState = &repositoryActionVariableResource{}
+	_ resource.Resource                 = &repositoryActionVariableResource{}
+	_ resource.ResourceWithConfigure    = &repositoryActionVariableResource{}
+	_ resource.ResourceWithImportState  = &repositoryActionVariableResource{}
+	_ resource.ResourceWithModifyPlan   = &repositoryActionVariableResource{}
+	_ resource.ResourceWithUpgradeState = &repositoryActionVariableResource{}
 )
 
 // repositoryActionVariableResource is the resource implementation.
@@ -33,6 +35,7 @@ type repositoryActionVariableResource struct {
 
 // repositoryActionVariableResourceModel maps the resource schema data.
 type repositoryActionVariableResourceModel struct {
+	Repository   types.String `tfsdk:"repository"`
 	RepositoryID types.Int64  `tfsdk:"repository_id"`
 	Name         types.String `tfsdk:"name"`
 	Value        types.String `tfsdk:"value"`
@@ -47,13 +50,18 @@ func (r *repositoryActionVariableResource) Metadata(_ context.Context, req resou
 func (r *repositoryActionVariableResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Forgejo repository action variable resource.",
+		Version:     1,
 
 		Attributes: map[string]schema.Attribute{
-			"repository_id": schema.Int64Attribute{
-				Description: "Numeric identifier of the repository.",
+			"repository": schema.StringAttribute{
+				Description: repositoryRefDescription,
 				Required:    true,
+			},
+			"repository_id": schema.Int64Attribute{
+				Description: repositoryIDDescription,
+				Computed:    true,
 				PlanModifiers: []planmodifier.Int64{
-					int64planmodifier.RequiresReplace(),
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"name": schema.StringAttribute{
@@ -100,59 +108,42 @@ func (r *repositoryActionVariableResource) Configure(_ context.Context, req reso
 	r.client = client.Client
 }
 
+// ModifyPlan tells a renamed repository (update in place) from a different
+// repository (replace) when `repository` changes.
+func (r *repositoryActionVariableResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	modifyPlanRepositoryRef(ctx, r.client, req, resp)
+}
+
+// UpgradeState adds `repository` to state written before schema version 1.
+func (r *repositoryActionVariableResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: upgradeParentRefState(fillRepositoryName(r.client)),
+	}
+}
+
 // Create creates the resource and sets the initial Terraform state.
 func (r *repositoryActionVariableResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer un(trace(ctx, "Create repository action variable resource"))
 
-	var (
-		repo repositoryResourceModel
-		data repositoryActionVariableResourceModel
-	)
+	var data repositoryActionVariableResourceModel
 
 	// Read Terraform plan data into model
-	diags := req.Plan.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Read repository", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		var msg string
-		if res == nil {
-			msg = fmt.Sprintf("Unknown error with nil response: %s", err)
-		} else {
-			tflog.Error(ctx, "Error", map[string]any{
-				"status": res.Status,
-			})
-
-			switch res.StatusCode {
-			case 404:
-				msg = fmt.Sprintf(
-					"Repository with id %d not found: %s",
-					data.RepositoryID.ValueInt64(),
-					err,
-				)
-			default:
-				msg = fmt.Sprintf("Unknown error: %s", err)
-			}
-		}
-		resp.Diagnostics.AddError("Unable to read repository", msg)
-
+	// Resolve the repository named by the plan
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Create repository action variable", map[string]any{
-		"user":  repo.Owner.ValueString(),
-		"repo":  repo.Name.ValueString(),
+		"user":  owner,
+		"repo":  repo,
 		"name":  data.Name.ValueString(),
 		"value": data.Value.ValueString(),
 	})
@@ -164,7 +155,7 @@ func (r *repositoryActionVariableResource) Create(ctx context.Context, req resou
 	}
 
 	// Validate API request body
-	err = opts.Validate()
+	err := opts.Validate()
 	if err != nil {
 		resp.Diagnostics.AddError("Input validation error", err.Error())
 
@@ -172,9 +163,9 @@ func (r *repositoryActionVariableResource) Create(ctx context.Context, req resou
 	}
 
 	// Use Forgejo client to create new repository action variable
-	res, err = r.client.CreateRepoActionVariable(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+	res, err := r.client.CreateRepoActionVariable(
+		owner,
+		repo,
 		opts,
 	)
 	if err != nil {
@@ -192,8 +183,8 @@ func (r *repositoryActionVariableResource) Create(ctx context.Context, req resou
 			case 404:
 				msg = fmt.Sprintf(
 					"Repository with owner %s and name %s not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					err,
 				)
 			case 409:
@@ -211,6 +202,9 @@ func (r *repositoryActionVariableResource) Create(ctx context.Context, req resou
 		return
 	}
 
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -220,62 +214,43 @@ func (r *repositoryActionVariableResource) Create(ctx context.Context, req resou
 func (r *repositoryActionVariableResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	defer un(trace(ctx, "Read repository action variable resource"))
 
-	var (
-		repo repositoryResourceModel
-		data repositoryActionVariableResourceModel
-	)
+	var data repositoryActionVariableResourceModel
 
 	// Read Terraform prior state data into the model
-	diags := req.State.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Read repository", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		var msg string
-		if res == nil {
-			msg = fmt.Sprintf("Unknown error with nil response: %s", err)
-		} else {
-			tflog.Error(ctx, "Error", map[string]any{
-				"status": res.Status,
-			})
-
-			switch res.StatusCode {
-			case 404:
-				msg = fmt.Sprintf(
-					"Repository with id %d not found: %s",
-					data.RepositoryID.ValueInt64(),
-					err,
-				)
-			default:
-				msg = fmt.Sprintf("Unknown error: %s", err)
-			}
-		}
-		resp.Diagnostics.AddError("Unable to read repository", msg)
+	// Resolve the repository the resource belongs to
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !found {
+		resp.Diagnostics.AddError(
+			"Unable to get repository by id",
+			fmt.Sprintf(
+				"Repository with id %d not found.",
+				data.RepositoryID.ValueInt64(),
+			),
+		)
 
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Read repository action variable", map[string]any{
-		"user": repo.Owner.ValueString(),
-		"repo": repo.Name.ValueString(),
+		"user": owner,
+		"repo": repo,
 		"name": data.Name.ValueString(),
 	})
 
 	// Use Forgejo client to get repository action variable
 	variable, res, err := r.client.GetRepoActionVariable(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+		owner,
+		repo,
 		data.Name.ValueString(),
 	)
 	if err != nil {
@@ -291,8 +266,8 @@ func (r *repositoryActionVariableResource) Read(ctx context.Context, req resourc
 			case 404:
 				msg = fmt.Sprintf(
 					"Repository action variable with user '%s' repo '%s' and name %s not found: %s",
-					repo.Owner.ValueString(),
-					repo.Name.ValueString(),
+					owner,
+					repo,
 					data.Name.String(),
 					err,
 				)
@@ -308,6 +283,9 @@ func (r *repositoryActionVariableResource) Read(ctx context.Context, req resourc
 	data.Name = types.StringValue(variable.Name)
 	data.Value = types.StringValue(variable.Data)
 
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -317,55 +295,25 @@ func (r *repositoryActionVariableResource) Read(ctx context.Context, req resourc
 func (r *repositoryActionVariableResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer un(trace(ctx, "Update repository action variable resource"))
 
-	var (
-		repo repositoryResourceModel
-		data repositoryActionVariableResourceModel
-	)
+	var data repositoryActionVariableResourceModel
 
 	// Read Terraform plan data into model
-	diags := req.Plan.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Read repository", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		var msg string
-		if res == nil {
-			msg = fmt.Sprintf("Unknown error with nil response: %s", err)
-		} else {
-			tflog.Error(ctx, "Error", map[string]any{
-				"status": res.Status,
-			})
-
-			switch res.StatusCode {
-			case 404:
-				msg = fmt.Sprintf(
-					"Repository with id %d not found: %s",
-					data.RepositoryID.ValueInt64(),
-					err,
-				)
-			default:
-				msg = fmt.Sprintf("Unknown error: %s", err)
-			}
-		}
-		resp.Diagnostics.AddError("Unable to read repository", msg)
-
+	// Resolve the repository named by the plan
+	rep, diags := plannedRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Update repository action variable", map[string]any{
-		"user":  repo.Owner.ValueString(),
-		"repo":  repo.Name.ValueString(),
+		"user":  owner,
+		"repo":  repo,
 		"name":  data.Name.ValueString(),
 		"value": data.Value.ValueString(),
 	})
@@ -377,7 +325,7 @@ func (r *repositoryActionVariableResource) Update(ctx context.Context, req resou
 	}
 
 	// Validate API request body
-	err = opts.Validate()
+	err := opts.Validate()
 	if err != nil {
 		resp.Diagnostics.AddError("Input validation error", err.Error())
 
@@ -385,9 +333,9 @@ func (r *repositoryActionVariableResource) Update(ctx context.Context, req resou
 	}
 
 	// Use Forgejo client to update repository action variable
-	res, err = r.client.UpdateRepoActionVariable(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+	res, err := r.client.UpdateRepoActionVariable(
+		owner,
+		repo,
 		data.Name.ValueString(),
 		opts,
 	)
@@ -406,8 +354,8 @@ func (r *repositoryActionVariableResource) Update(ctx context.Context, req resou
 			case 404:
 				msg = fmt.Sprintf(
 					"Repository with owner %s and name %s not found: %s",
-					repo.Owner.String(),
-					repo.Name.String(),
+					owner,
+					repo,
 					err,
 				)
 			default:
@@ -419,6 +367,9 @@ func (r *repositoryActionVariableResource) Update(ctx context.Context, req resou
 		return
 	}
 
+	data.Repository = repositoryRefValue(data.Repository, rep)
+	data.RepositoryID = types.Int64Value(rep.ID)
+
 	// Save data into Terraform state
 	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
@@ -428,62 +379,36 @@ func (r *repositoryActionVariableResource) Update(ctx context.Context, req resou
 func (r *repositoryActionVariableResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	defer un(trace(ctx, "Delete repository action variable resource"))
 
-	var (
-		repo repositoryResourceModel
-		data repositoryActionVariableResourceModel
-	)
+	var data repositoryActionVariableResourceModel
 
 	// Read Terraform prior state data into the model
-	diags := req.State.Get(ctx, &data)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	tflog.Info(ctx, "Read repository", map[string]any{
-		"id": data.RepositoryID.ValueInt64(),
-	})
-
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(data.RepositoryID.ValueInt64())
-	if err != nil {
-		var msg string
-		if res == nil {
-			msg = fmt.Sprintf("Unknown error with nil response: %s", err)
-		} else {
-			tflog.Error(ctx, "Error", map[string]any{
-				"status": res.Status,
-			})
-
-			switch res.StatusCode {
-			case 404:
-				msg = fmt.Sprintf(
-					"Repository with id %d not found: %s",
-					data.RepositoryID.ValueInt64(),
-					err,
-				)
-			default:
-				msg = fmt.Sprintf("Unknown error: %s", err)
-			}
-		}
-		resp.Diagnostics.AddError("Unable to read repository", msg)
-
+	// Resolve the repository the resource belongs to
+	rep, found, diags := currentRepository(ctx, r.client, data.Repository, data.RepositoryID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Map response body to model
-	repo.from(rep)
+	if !found {
+		// The repository is gone, and the repository action variable with it
+		return
+	}
+	owner, repo := rep.Owner.UserName, rep.Name
 
 	tflog.Info(ctx, "Delete repository action variable", map[string]any{
-		"user": repo.Owner.ValueString(),
-		"repo": repo.Name.ValueString(),
+		"user": owner,
+		"repo": repo,
 		"name": data.Name.ValueString(),
 	})
 
 	// Use Forgejo client to delete repository action variable
-	res, err = r.client.DeleteRepoActionVariable(
-		repo.Owner.ValueString(),
-		repo.Name.ValueString(),
+	res, err := r.client.DeleteRepoActionVariable(
+		owner,
+		repo,
 		data.Name.ValueString(),
 	)
 	if err != nil {
@@ -499,8 +424,8 @@ func (r *repositoryActionVariableResource) Delete(ctx context.Context, req resou
 			case 404:
 				msg = fmt.Sprintf(
 					"Repository action variable with user '%s' repo '%s' and name %s not found: %s",
-					repo.Owner.ValueString(),
-					repo.Name.ValueString(),
+					owner,
+					repo,
 					data.Name.String(),
 					err,
 				)
@@ -514,58 +439,35 @@ func (r *repositoryActionVariableResource) Delete(ctx context.Context, req resou
 	}
 }
 
-// ImportState imports the resource state from Terraform.
+// ImportState is called when importing an existing resource.
+// The import ID format is: owner:repo:variable_name
+// Example: terraform import forgejo_repository_action_variable.example my-org:my-repo:MY_VARIABLE.
 func (r *repositoryActionVariableResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	defer un(trace(ctx, "Import repository action variable resource"))
 
-	parts := strings.SplitN(req.ID, ":", 2)
-	if len(parts) != 2 {
+	parts := strings.Split(req.ID, ":")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
 		resp.Diagnostics.AddError(
 			"Invalid import ID",
-			fmt.Sprintf("Expected format: repository_id:variable_name, got: %s", req.ID),
+			fmt.Sprintf("Expected format: owner:repo:variable_name, got: %s", req.ID),
 		)
 		return
 	}
 
-	var repoID int64
-	if _, err := fmt.Sscanf(parts[0], "%d", &repoID); err != nil {
-		resp.Diagnostics.AddError(
-			"Invalid import ID",
-			fmt.Sprintf("Expected numeric repository_id, got: %s", parts[0]),
-		)
-		return
-	}
-
-	name := parts[1]
+	owner := parts[0]
+	repo := parts[1]
+	name := parts[2]
 
 	tflog.Info(ctx, "Importing repository action variable", map[string]any{
-		"repository_id": repoID,
-		"name":          name,
+		"owner": owner,
+		"repo":  repo,
+		"name":  name,
 	})
 
-	// Use Forgejo client to get repository by id
-	rep, res, err := r.client.GetRepoByID(repoID)
-	if err != nil {
-		var msg string
-		if res == nil {
-			msg = fmt.Sprintf("Unknown error with nil response: %s", err)
-		} else {
-			tflog.Error(ctx, "Error", map[string]any{
-				"status": res.Status,
-			})
-
-			switch res.StatusCode {
-			case 404:
-				msg = fmt.Sprintf(
-					"Repository with id %d not found: %s",
-					repoID, err,
-				)
-			default:
-				msg = fmt.Sprintf("Unknown error: %s", err)
-			}
-		}
-		resp.Diagnostics.AddError("Unable to import repository action variable", msg)
-
+	// Use Forgejo client to get repository by name
+	rep, diags := plannedRepository(ctx, r.client, types.StringValue(fmt.Sprintf("%s/%s", owner, repo)), types.Int64Null())
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -587,8 +489,8 @@ func (r *repositoryActionVariableResource) ImportState(ctx context.Context, req 
 			switch res.StatusCode {
 			case 404:
 				msg = fmt.Sprintf(
-					"Repository action variable with id %d and name %s not found: %s",
-					repoID, name, err,
+					"Repository action variable with user '%s' repo '%s' and name %s not found: %s",
+					owner, repo, name, err,
 				)
 			default:
 				msg = fmt.Sprintf("Unknown error: %s", err)
@@ -600,11 +502,12 @@ func (r *repositoryActionVariableResource) ImportState(ctx context.Context, req 
 	}
 
 	var data repositoryActionVariableResourceModel
-	data.RepositoryID = types.Int64Value(repoID)
+	data.Repository = types.StringValue(rep.FullName)
+	data.RepositoryID = types.Int64Value(rep.ID)
 	data.Name = types.StringValue(variable.Name)
 	data.Value = types.StringValue(variable.Data)
 
-	diags := resp.State.Set(ctx, &data)
+	diags = resp.State.Set(ctx, &data)
 	resp.Diagnostics.Append(diags...)
 }
 
