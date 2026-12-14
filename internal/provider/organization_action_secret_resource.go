@@ -123,7 +123,6 @@ func (r *organizationActionSecretResource) Create(ctx context.Context, req resou
 	tflog.Info(ctx, "Create organization action secret", map[string]any{
 		"org":  data.Organization.ValueString(),
 		"name": data.Name.ValueString(),
-		"data": data.Data.ValueString(),
 	})
 
 	// Generate API request body from plan
@@ -233,7 +232,6 @@ func (r *organizationActionSecretResource) Update(ctx context.Context, req resou
 	tflog.Info(ctx, "Update organization action secret", map[string]any{
 		"org":  data.Organization.ValueString(),
 		"name": data.Name.ValueString(),
-		"data": data.Data.ValueString(),
 	})
 
 	// Generate API request body from plan
@@ -311,21 +309,25 @@ func (r *organizationActionSecretResource) Delete(ctx context.Context, req resou
 		data.Name.ValueString(),
 	)
 	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
 		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Organization action secret with org %s and name %s not found: %s",
-				data.Organization.String(),
-				data.Name.String(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
+		if res == nil {
+			msg = fmt.Sprintf("Unknown error with nil response: %s", err)
+		} else {
+			tflog.Error(ctx, "Error", map[string]any{
+				"status": res.Status,
+			})
+
+			switch res.StatusCode {
+			case 404:
+				msg = fmt.Sprintf(
+					"Organization action secret with org %s and name %s not found: %s",
+					data.Organization.String(),
+					data.Name.String(),
+					err,
+				)
+			default:
+				msg = fmt.Sprintf("Unknown error: %s", err)
+			}
 		}
 		resp.Diagnostics.AddError("Unable to delete organization action secret", msg)
 

@@ -8,6 +8,8 @@ FEATURES:
 BUG FIXES:
 
 - `forgejo_repository`: keep `full_name` known in the plan for in-place updates that neither rename the repository nor change its owner. Previously every update marked it as known after apply, which forced replacement of resources referencing it, such as `forgejo_repository_branch_rule`, `forgejo_repository_tag_rule` and `forgejo_repository_webhook`
+- `forgejo_repository_action_secret`, `forgejo_organization_action_secret`: no longer write the secret value to the provider log at `INFO` level when creating or updating a secret
+- `forgejo_repository_action_secret`, `forgejo_organization_action_secret`: fix a crash when deleting a secret fails without an HTTP response, for example on a network error
 
 DEPENDENCIES:
 

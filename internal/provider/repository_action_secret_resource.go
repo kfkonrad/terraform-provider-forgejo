@@ -158,7 +158,6 @@ func (r *repositoryActionSecretResource) Create(ctx context.Context, req resourc
 		"user": repo.Owner.ValueString(),
 		"repo": repo.Name.ValueString(),
 		"name": data.Name.ValueString(),
-		"data": data.Data.ValueString(),
 	})
 
 	// Generate API request body from plan
@@ -347,7 +346,6 @@ func (r *repositoryActionSecretResource) Update(ctx context.Context, req resourc
 		"user": repo.Owner.ValueString(),
 		"repo": repo.Name.ValueString(),
 		"name": data.Name.ValueString(),
-		"data": data.Data.ValueString(),
 	})
 
 	// Generate API request body from plan
@@ -462,22 +460,26 @@ func (r *repositoryActionSecretResource) Delete(ctx context.Context, req resourc
 		data.Name.ValueString(),
 	)
 	if err != nil {
-		tflog.Error(ctx, "Error", map[string]any{
-			"status": res.Status,
-		})
-
 		var msg string
-		switch res.StatusCode {
-		case 404:
-			msg = fmt.Sprintf(
-				"Repository action secret with user \"%s\" repo \"%s\" and name %s not found: %s",
-				repo.Owner.ValueString(),
-				repo.Name.ValueString(),
-				data.Name.String(),
-				err,
-			)
-		default:
-			msg = fmt.Sprintf("Unknown error: %s", err)
+		if res == nil {
+			msg = fmt.Sprintf("Unknown error with nil response: %s", err)
+		} else {
+			tflog.Error(ctx, "Error", map[string]any{
+				"status": res.Status,
+			})
+
+			switch res.StatusCode {
+			case 404:
+				msg = fmt.Sprintf(
+					"Repository action secret with user \"%s\" repo \"%s\" and name %s not found: %s",
+					repo.Owner.ValueString(),
+					repo.Name.ValueString(),
+					data.Name.String(),
+					err,
+				)
+			default:
+				msg = fmt.Sprintf("Unknown error: %s", err)
+			}
 		}
 		resp.Diagnostics.AddError("Unable to delete repository action secret", msg)
 
